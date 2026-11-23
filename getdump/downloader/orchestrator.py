@@ -5,6 +5,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -17,6 +18,7 @@ from getdump.config import (
 from getdump.crawler.lesson_fetcher import fetch_lesson_page
 from getdump.crawler.models import Course, Lesson
 from getdump.downloader.file_downloader import write_text_file
+from getdump.downloader.media_downloader import MediaDownloader
 from getdump.downloader.naming import format_numbered_name, sanitize_name
 from getdump.extractors.quiz_extractor import (
     parse_poll,
@@ -200,3 +202,143 @@ def run_text_download(
         report.total_skipped,
     )
     return report
+
+
+@dataclass
+class MediaReport:
+    """Summary report detailing the outcome of a media download run."""
+
+    downloaded: list[Path] = field(default_factory=list)
+    skipped: list[Path] = field(default_factory=list)
+    errors: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def total_downloaded(self) -> int:
+        return len(self.downloaded)
+
+    @property
+    def total_skipped(self) -> int:
+        return len(self.skipped)
+
+    @property
+    def total_errors(self) -> int:
+        return len(self.errors)
+
+
+def _make_media_progress_hook(
+    current_idx: int,
+    total_count: int,
+    lesson_title: str,
+    file_title_holder: list[str],
+    progress_callback: Callable[[int, int, str, str], None] | None,
+) -> Callable[[dict[str, Any]], None]:
+    def hook(d: dict[str, Any]) -> None:
+        filename = d.get("filename")
+        if filename:
+            file_title_holder[0] = Path(filename).name
+        elif "info_dict" in d and d["info_dict"].get("title"):
+            file_title_holder[0] = str(d["info_dict"]["title"])
+        if progress_callback:
+            progress_callback(current_idx, total_count, lesson_title, file_title_holder[0])
+
+    return hook
+
+
+def run_media_download(
+    client: httpx.Client,
+    course: Course,
+    selected_lesson_ids: list[str] | set[str],
+    output_root: Path | str,
+    cookiefile: Path | str | None = None,
+    progress_cb: Callable[[int, int, str, str], None] | None = None,
+    downloader: MediaDownloader | None = None,
+) -> MediaReport:
+    """Download audio and video media for selected lessons sequentially.
+
+    - Iterates over lessons in course order.
+    - Media files are downloaded into lesson_dir / 'media'.
+    - Skips already downloaded completed files without contacting servers.
+    - Calls progress_cb(current, total, lesson_title, file_title).
+    - Errors on individual lessons are logged in MediaReport and do not interrupt other lessons.
+    - Applies REQUEST_DELAY_SEC between lesson downloads.
+    """
+    output_path = Path(output_root)
+    report = MediaReport()
+
+    plan = plan_course_dirs(course, output_path)
+    lesson_paths: dict[str, Path] = plan.get("lesson_paths", {})
+
+    selected_set = set(selected_lesson_ids)
+    target_lessons: list[Lesson] = []
+
+    for section in sorted(course.sections, key=lambda s: s.order):
+        for lesson in sorted(section.lessons, key=lambda les: les.order):
+            if lesson.id in selected_set:
+                target_lessons.append(lesson)
+
+    total = len(target_lessons)
+    logger.info(
+        "Starting media download for %d lessons in course '%s'",
+        total,
+        course.title,
+    )
+
+    if total == 0:
+        return report
+
+    if downloader is None:
+        downloader = MediaDownloader(cookiefile=cookiefile)
+
+    for idx, lesson in enumerate(target_lessons, start=1):
+        lesson_dir = lesson_paths.get(lesson.id)
+        if not lesson_dir:
+            raw_lesson_name = format_numbered_name(lesson.order, lesson.title)
+            lesson_dir = output_path / sanitize_name(course.title) / sanitize_name(raw_lesson_name)
+
+        media_dir = lesson_dir / "media"
+        current_file_title = [""]
+        hook = _make_media_progress_hook(
+            current_idx=idx,
+            total_count=total,
+            lesson_title=lesson.title,
+            file_title_holder=current_file_title,
+            progress_callback=progress_cb,
+        )
+
+        try:
+            if progress_cb:
+                progress_cb(idx, total, lesson.title, "")
+
+            result = downloader.download_lesson_media(
+                lesson_url=lesson.url,
+                media_dir=media_dir,
+                progress_cb=hook,
+            )
+
+            if result.ok:
+                if result.skipped:
+                    report.skipped.extend(result.files)
+                else:
+                    report.downloaded.extend(result.files)
+            else:
+                report.errors.append((lesson.title, result.error or "Ошибка скачивания медиа"))
+
+            if REQUEST_DELAY_SEC > 0 and idx < total:
+                time.sleep(REQUEST_DELAY_SEC)
+
+        except Exception as exc:
+            logger.exception("Error during media download of lesson %s: %s", lesson.title, exc)
+            report.errors.append((lesson.title, str(exc)))
+
+        finally:
+            if progress_cb:
+                progress_cb(idx, total, lesson.title, current_file_title[0])
+
+    logger.info(
+        "Media download complete: %d downloaded, %d skipped, %d errors",
+        report.total_downloaded,
+        report.total_skipped,
+        report.total_errors,
+    )
+    return report
+
