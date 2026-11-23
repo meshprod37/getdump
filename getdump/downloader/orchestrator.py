@@ -2,6 +2,7 @@
 
 import logging
 import time
+import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,16 +11,19 @@ from typing import Any
 import httpx
 
 from getdump.config import (
+    ATTACHMENT_EXTENSIONS,
     DEFAULT_LESSON_FILENAME,
     DEFAULT_POLLS_FILENAME,
     DEFAULT_TESTS_FILENAME,
+    MAX_ATTACHMENT_MB,
     REQUEST_DELAY_SEC,
 )
 from getdump.crawler.lesson_fetcher import fetch_lesson_page
 from getdump.crawler.models import Course, Lesson
-from getdump.downloader.file_downloader import write_text_file
+from getdump.downloader.file_downloader import write_binary_file, write_text_file
 from getdump.downloader.media_downloader import MediaDownloader
 from getdump.downloader.naming import format_numbered_name, sanitize_name
+from getdump.extractors.attachments import extract_attachments
 from getdump.extractors.quiz_extractor import (
     parse_poll,
     parse_quiz,
@@ -31,6 +35,26 @@ from getdump.storage.layout import plan_course_dirs
 
 logger = logging.getLogger(__name__)
 
+MIME_TO_EXT: dict[str, str] = {
+    "application/pdf": ".pdf",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.ms-excel": ".xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.ms-powerpoint": ".ppt",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/zip": ".zip",
+    "application/x-zip-compressed": ".zip",
+    "application/x-rar-compressed": ".rar",
+    "application/vnd.rar": ".rar",
+    "application/x-7z-compressed": ".7z",
+    "text/plain": ".txt",
+    "text/csv": ".csv",
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+}
+
 
 @dataclass
 class DownloadReport:
@@ -41,10 +65,19 @@ class DownloadReport:
     errors: list[tuple[str, str]] = field(default_factory=list)
     polls_written: int = 0
     quizzes_written: int = 0
+    attachments_written: int = 0
+    attachments_errors: int = 0
+    manifest_path: Path | None = None
 
     @property
     def lessons_written(self) -> int:
-        return max(0, self.total_downloaded - self.polls_written - self.quizzes_written)
+        return max(
+            0,
+            self.total_downloaded
+            - self.polls_written
+            - self.quizzes_written
+            - self.attachments_written,
+        )
 
     @property
     def total_downloaded(self) -> int:
@@ -182,6 +215,116 @@ def run_text_download(
                 report.downloaded.append(written_quiz_path)
                 report.quizzes_written += 1
 
+            # 4. Download attachments if any
+            attachments = extract_attachments(html)
+            if attachments:
+                files_dir = lesson_dir / "files"
+                for att in attachments:
+                    try:
+                        att_url = att.url
+                        if not att_url.startswith(("http://", "https://")):
+                            if client.base_url:
+                                att_url = str(client.base_url.join(att_url))
+
+                        resp = client.get(att_url, follow_redirects=True)
+                        if resp.status_code >= 400:
+                            logger.warning(
+                                "Failed to fetch attachment %s for %s: HTTP %s",
+                                att.url,
+                                lesson.title,
+                                resp.status_code,
+                            )
+                            report.errors.append(
+                                (
+                                    lesson.title,
+                                    f"Ошибка скачивания вложения {att.title}: HTTP {resp.status_code}",
+                                )
+                            )
+                            report.attachments_errors += 1
+                            continue
+
+                        ct = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                        if ct.startswith("text/html"):
+                            logger.warning(
+                                "Skipping attachment %s: received HTML page instead of file",
+                                att.url,
+                            )
+                            continue
+
+                        max_bytes = MAX_ATTACHMENT_MB * 1024 * 1024
+                        cl_header = resp.headers.get("content-length")
+                        if cl_header and cl_header.isdigit() and int(cl_header) > max_bytes:
+                            logger.warning(
+                                "Skipping attachment %s: size %s bytes exceeds limit %d MB",
+                                att.url,
+                                cl_header,
+                                MAX_ATTACHMENT_MB,
+                            )
+                            report.errors.append(
+                                (
+                                    lesson.title,
+                                    f"Вложение {att.title} превышает лимит {MAX_ATTACHMENT_MB} МБ",
+                                )
+                            )
+                            report.attachments_errors += 1
+                            continue
+
+                        content = resp.content
+                        if len(content) > max_bytes:
+                            logger.warning(
+                                "Skipping attachment %s: content size %d bytes exceeds limit %d MB",
+                                att.url,
+                                len(content),
+                                MAX_ATTACHMENT_MB,
+                            )
+                            report.errors.append(
+                                (
+                                    lesson.title,
+                                    f"Вложение {att.title} превышает лимит {MAX_ATTACHMENT_MB} МБ",
+                                )
+                            )
+                            report.attachments_errors += 1
+                            continue
+
+                        # Determine file name
+                        file_name = att.title.strip() if att.title else ""
+                        if not file_name or file_name == "attachment":
+                            parsed_url = urllib.parse.urlparse(att.url)
+                            file_name = (
+                                Path(urllib.parse.unquote(parsed_url.path)).name or "attachment"
+                            )
+
+                        # Prioritize Content-Type extension over missing URL extension
+                        mime_ext = MIME_TO_EXT.get(ct)
+                        if mime_ext:
+                            if not file_name.lower().endswith(mime_ext):
+                                if not any(
+                                    file_name.lower().endswith(f".{e}")
+                                    for e in ATTACHMENT_EXTENSIONS
+                                ):
+                                    file_name = f"{file_name}{mime_ext}"
+                        elif att.ext and not file_name.lower().endswith(f".{att.ext.lower()}"):
+                            file_name = f"{file_name}.{att.ext}"
+
+                        written_file = write_binary_file(files_dir / file_name, content)
+                        report.downloaded.append(written_file)
+                        report.attachments_written += 1
+
+                        if REQUEST_DELAY_SEC > 0:
+                            time.sleep(REQUEST_DELAY_SEC)
+
+                    except Exception as exc:
+                        logger.exception(
+                            "Error downloading attachment %s for %s: %s",
+                            att.url,
+                            lesson.title,
+                            exc,
+                        )
+                        report.errors.append(
+                            (lesson.title, f"Ошибка скачивания вложения {att.title}: {exc}")
+                        )
+                        report.attachments_errors += 1
+
             if REQUEST_DELAY_SEC > 0 and idx < total:
                 time.sleep(REQUEST_DELAY_SEC)
 
@@ -211,6 +354,7 @@ class MediaReport:
     downloaded: list[Path] = field(default_factory=list)
     skipped: list[Path] = field(default_factory=list)
     errors: list[tuple[str, str]] = field(default_factory=list)
+    manifest_path: Path | None = None
 
     @property
     def total_downloaded(self) -> int:
