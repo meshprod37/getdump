@@ -5,6 +5,7 @@ from pathlib import Path
 import httpx
 
 from getdump.crawler.course_parser import scan_course
+from getdump.downloader.file_downloader import write_binary_file
 from getdump.downloader.media_downloader import MediaDownloader, MediaResult
 from getdump.downloader.orchestrator import run_media_download, run_text_download
 
@@ -452,4 +453,109 @@ def test_run_media_download_empty_selection(tmp_path: Path):
     assert report.total_downloaded == 0
     assert report.total_skipped == 0
     assert report.total_errors == 0
+
+
+def test_write_binary_file_collision_resolution(tmp_path: Path):
+    target = tmp_path / "files" / "report.pdf"
+
+    file1 = write_binary_file(target, b"version 1")
+    assert file1.name == "report.pdf"
+    assert file1.read_bytes() == b"version 1"
+
+    file2 = write_binary_file(target, b"version 2")
+    assert file2.name == "report_1.pdf"
+    assert file2.read_bytes() == b"version 2"
+
+    file3 = write_binary_file(target, b"version 3")
+    assert file3.name == "report_2.pdf"
+    assert file3.read_bytes() == b"version 3"
+
+
+def test_attachment_download_in_run_text_download(tmp_path: Path, monkeypatch):
+    html_lesson_with_attachments = """<!DOCTYPE html>
+    <html><body>
+      <div class="lesson-content">
+        <h2>Урок с вложениями</h2>
+        <p>Материалы:</p>
+        <a href="/download/guide" title="Методичка">Скачать методичку</a>
+        <a href="/download/fake_file">Файл-ошибка</a>
+        <a href="/download/oversized.zip">Тяжелый архив</a>
+      </div>
+    </body></html>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if "training" in path:
+            return httpx.Response(200, text=HTML_COURSE_PAGE)
+        if "id=101" in str(request.url):
+            return httpx.Response(200, text=html_lesson_with_attachments)
+        if path == "/download/guide":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/pdf"},
+                content=b"%PDF-1.4 sample content",
+            )
+        if path == "/download/fake_file":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                text="<html><body>Страница с ошибкой</body></html>",
+            )
+        if path == "/download/oversized.zip":
+            # Simulate Content-Length exceeding 500 MB (e.g. 600 MB)
+            return httpx.Response(
+                200,
+                headers={
+                    "Content-Type": "application/zip",
+                    "Content-Length": str(600 * 1024 * 1024),
+                },
+                content=b"dummy",
+            )
+        return httpx.Response(404, text="Not found")
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.Client(
+        base_url="https://school.getcourse.ru",
+        transport=transport,
+        follow_redirects=True,
+    )
+
+    course = scan_course(
+        client,
+        "https://school.getcourse.ru/teach/control/training/view/id/1",
+        probe_count=0,
+    )
+
+    report = run_text_download(
+        client=client,
+        course=course,
+        selected_lesson_ids=["101"],
+        output_root=tmp_path,
+    )
+
+    # 1 lesson text + 1 attachment
+    assert report.lessons_written == 1
+    assert report.attachments_written == 1
+    assert report.attachments_errors == 1  # oversized file counted in errors
+
+    lesson_files_dir = tmp_path / "Тестовый Курс" / "01_Раздел 1" / "01_Урок 1" / "files"
+    assert lesson_files_dir.exists()
+
+    # Guide must have .pdf appended from Content-Type
+    pdf_files = list(lesson_files_dir.glob("*.pdf"))
+    assert len(pdf_files) == 1
+    assert pdf_files[0].read_bytes().startswith(b"%PDF-1.4")
+
+    # HTML page should NOT be downloaded
+    assert not any(f.suffix == ".html" for f in lesson_files_dir.iterdir())
+    # Oversized zip should NOT be downloaded
+    assert not any(f.suffix == ".zip" for f in lesson_files_dir.iterdir())
+
+    # Manifest should be generated automatically
+    assert report.manifest_path is not None
+    assert report.manifest_path.exists()
+    manifest_text = report.manifest_path.read_text(encoding="utf-8")
+    assert "- Вложений: 1" in manifest_text
+
 
