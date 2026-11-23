@@ -18,7 +18,7 @@ from getdump.auth.session import (
 from getdump.config import COOKIE_FILE_PATH, DEFAULT_DOWNLOAD_DIR
 from getdump.crawler.course_parser import scan_course
 from getdump.crawler.models import Course
-from getdump.downloader.orchestrator import run_text_download
+from getdump.downloader.orchestrator import run_media_download, run_text_download
 from getdump.gui.course_tree import CourseTreePanel, build_tree_data
 from getdump.gui.log_panel import LogPanel
 
@@ -170,16 +170,17 @@ class MainWindow(ctk.CTk):
         self.tree_panel.grid(row=4, column=0, sticky="nsew", padx=14, pady=2)
 
     def _init_download_controls(self) -> None:
-        """Initialize step 3 download button and progress indicators (media: disabled)."""
+        """Initialize step 3 download button and progress indicators."""
         download_frame = ctk.CTkFrame(self)
         download_frame.grid(row=5, column=0, sticky="ew", padx=14, pady=6)
         download_frame.grid_columnconfigure(1, weight=1)
 
         self.download_media_btn = ctk.CTkButton(
             download_frame,
-            text="3. Скачать всё медиа",
+            text="3. Скачать медиа",
             state="disabled",
             width=210,
+            command=self._on_start_media_download,
         )
         self.download_media_btn.grid(row=0, column=0, padx=10, pady=8, sticky="w")
 
@@ -201,15 +202,15 @@ class MainWindow(ctk.CTk):
         self.log_panel.grid(row=7, column=0, sticky="ew", padx=14, pady=(2, 10))
 
     def _update_download_button_state(self) -> None:
-        """Update the enabled/disabled state of the '2. Скачать текст' button."""
-        if (
+        """Update the enabled/disabled state of the download buttons."""
+        can_download = bool(
             self._current_course
             and self.tree_panel.has_selected_lessons()
             and not self._is_working
-        ):
-            self.download_text_btn.configure(state="normal")
-        else:
-            self.download_text_btn.configure(state="disabled")
+        )
+        state = "normal" if can_download else "disabled"
+        self.download_text_btn.configure(state=state)
+        self.download_media_btn.configure(state=state)
 
     def _on_browse_directory(self) -> None:
         """Open a directory selection dialog and update download directory input."""
@@ -258,6 +259,7 @@ class MainWindow(ctk.CTk):
         self._is_working = True
         self.login_btn.configure(state="disabled")
         self.download_text_btn.configure(state="disabled")
+        self.download_media_btn.configure(state="disabled")
         self.auth_status_label.configure(
             text="статус входа: ● проверка...",
             text_color="#f39c12",
@@ -343,6 +345,7 @@ class MainWindow(ctk.CTk):
         self._is_working = True
         self.login_btn.configure(state="disabled")
         self.download_text_btn.configure(state="disabled")
+        self.download_media_btn.configure(state="disabled")
         self.progress_bar.set(0.0)
         self.progress_label.configure(
             text=f"0/{len(selected_ids)} уроков (запуск скачивания текста...)"
@@ -381,6 +384,69 @@ class MainWindow(ctk.CTk):
             self.queue.put(("log", f"Ошибка при скачивании текста: {exc}"))
         finally:
             self.queue.put(("download_done_signal", None))
+
+    def _on_start_media_download(self) -> None:
+        """Handle click on '3. Скачать медиа' in a non-blocking background thread."""
+        if self._is_working:
+            return
+
+        if not self._current_course:
+            self.log_panel.log("Ошибка: курс не просканирован.")
+            return
+
+        selected_ids = self.tree_panel.get_selected_lesson_ids()
+        if not selected_ids:
+            self.log_panel.log("Предупреждение: не выбрано ни одного урока для скачивания медиа.")
+            return
+
+        output_dir = Path(self.dir_entry.get().strip() or DEFAULT_DOWNLOAD_DIR)
+        cookie_path = self.cookie_entry.get().strip() or str(COOKIE_FILE_PATH)
+
+        self._is_working = True
+        self.login_btn.configure(state="disabled")
+        self.download_text_btn.configure(state="disabled")
+        self.download_media_btn.configure(state="disabled")
+        self.progress_bar.set(0.0)
+        self.progress_label.configure(
+            text=f"0/{len(selected_ids)} уроков (запуск скачивания медиа...)"
+        )
+        self.log_panel.log(
+            f"Запуск скачивания медиа: {len(selected_ids)} уроков в '{output_dir}'"
+        )
+
+        self._worker_thread = threading.Thread(
+            target=self._run_media_worker,
+            args=(selected_ids, output_dir, cookie_path),
+            daemon=True,
+        )
+        self._worker_thread.start()
+        self.after(50, self._process_queue)
+
+    def _run_media_worker(
+        self, selected_ids: list[str], output_dir: Path, cookie_path: str
+    ) -> None:
+        """Worker executing media download in background thread."""
+        try:
+            client = self._session or httpx.Client(follow_redirects=True)
+
+            def progress_callback(cur: int, tot: int, lesson_title: str, file_title: str) -> None:
+                self.queue.put(("media_progress", cur, tot, lesson_title, file_title))
+
+            report = run_media_download(
+                client=client,
+                course=self._current_course,
+                selected_lesson_ids=selected_ids,
+                output_root=output_dir,
+                cookiefile=cookie_path,
+                progress_cb=progress_callback,
+            )
+            self.queue.put(("media_finished", report))
+
+        except Exception as exc:
+            logger.exception("Unexpected error in media download worker: %s", exc)
+            self.queue.put(("log", f"Ошибка при скачивании медиа: {exc}"))
+        finally:
+            self.queue.put(("media_done_signal", None))
 
     def _process_queue(self) -> None:
         """Process messages from background workers on the Tkinter main thread."""
@@ -447,13 +513,42 @@ class MainWindow(ctk.CTk):
                     f"{report.total_errors} ошибок"
                 )
                 self.progress_label.configure(text=status_summary)
-                self.log_panel.log(f"Загрузка завершена! {status_summary}")
+                self.log_panel.log(f"Загрузка текста завершена! {status_summary}")
                 for p in report.downloaded:
                     self.log_panel.log(f"  Сохранено: {p}")
                 for lesson_title, err in report.errors:
                     self.log_panel.log(f"  Ошибка в '{lesson_title}': {err}")
 
-            elif event_type in ("scan_finished", "download_done_signal"):
+            elif event_type == "media_progress":
+                cur, tot, lesson_title, file_title = payload
+                ratio = cur / tot if tot > 0 else 0.0
+                self.progress_bar.set(ratio)
+                if file_title:
+                    self.progress_label.configure(
+                        text=f"{cur}/{tot} уроков: {lesson_title} — {file_title}"
+                    )
+                    self.log_panel.log(f"[{cur}/{tot}] Скачивание медиа ({lesson_title}): {file_title}")
+                else:
+                    self.progress_label.configure(text=f"{cur}/{tot} уроков: {lesson_title}")
+                    self.log_panel.log(f"[{cur}/{tot}] Обработка медиа: {lesson_title}")
+
+            elif event_type == "media_finished":
+                report = payload[0]
+                status_summary = (
+                    f"Медиа готово: {report.total_downloaded} скачано, "
+                    f"{report.total_skipped} пропущено, "
+                    f"{report.total_errors} ошибок"
+                )
+                self.progress_label.configure(text=status_summary)
+                self.log_panel.log(f"Загрузка медиа завершена! {status_summary}")
+                for p in report.downloaded:
+                    self.log_panel.log(f"  Скачано: {p}")
+                for p in report.skipped:
+                    self.log_panel.log(f"  Пропущено (уже существует): {p}")
+                for lesson_title, err in report.errors:
+                    self.log_panel.log(f"  Ошибка в '{lesson_title}': {err}")
+
+            elif event_type in ("scan_finished", "download_done_signal", "media_done_signal"):
                 finished = True
                 self._is_working = False
                 self.login_btn.configure(state="normal")
