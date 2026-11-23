@@ -7,6 +7,8 @@ DEFAULT_DOWNLOAD_DIR: Path = Path.home() / "Downloads"
 DEFAULT_CONFIG_DIR: Path = Path.home() / ".getdump"
 COOKIE_FILE_PATH: Path = DEFAULT_CONFIG_DIR / "cookies.txt"
 DEFAULT_LESSON_FILENAME: str = "урок.md"
+DEFAULT_POLLS_FILENAME: str = "опросы.md"
+DEFAULT_TESTS_FILENAME: str = "тесты.md"
 
 # Authorization
 AUTH_COOKIE_NAMES: list[str] = ["PHPSESSID5"]
@@ -92,4 +94,55 @@ TEST_SELECTORS: list[str] = [
     "form.quiz-form",
     "[class*='test-wrapper']",
     "[class*='quiz-container']",
+]
+
+# Quiz and poll element selectors for parsing internal structure
+QUIZ_QUESTION_SELECTORS: list[str] = [
+    ".question-block",
+    ".quiz-question",
+    ".poll-question",
+    ".testing-question",
+    "[data-question]",
+    ".question",
+    "[class*='question-item']",
+    "[class*='question-wrapper']",
+    "[class*='quiz-question-item']",
+    "fieldset",
+]
+
+QUIZ_OPTION_SELECTORS: list[str] = [
+    ".option-item",
+    ".answer-item",
+    ".quiz-option",
+    ".poll-option",
+    ".answer",
+    "label.option",
+    "label.radio",
+    "label.checkbox",
+    "[class*='answer-variant']",
+    "[class*='option-row']",
+    ".form-check",
+    ".checkbox",
+    ".radio",
+]
+
+QUIZ_TITLE_SELECTORS: list[str] = [
+    ".quiz-title",
+    ".poll-title",
+    ".test-title",
+    "h2",
+    "h3",
+    "h4",
+    ".title",
+]
+
+QUIZ_CORRECT_MARKER_SELECTORS: list[str] = [
+    ".correct",
+    ".right",
+    ".is-correct",
+    ".success",
+    "[data-correct='true']",
+    "[data-correct='1']",
+    "[data-is-correct='true']",
+    "[data-is-correct='1']",
 ]
