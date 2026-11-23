@@ -41,6 +41,10 @@ class DownloadReport:
     quizzes_written: int = 0
 
     @property
+    def lessons_written(self) -> int:
+        return max(0, self.total_downloaded - self.polls_written - self.quizzes_written)
+
+    @property
     def total_downloaded(self) -> int:
         return len(self.downloaded)
 

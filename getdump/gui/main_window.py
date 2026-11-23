@@ -138,7 +138,7 @@ class MainWindow(ctk.CTk):
         # Step 2: Download text (enabled when lessons are selected)
         self.download_text_btn = ctk.CTkButton(
             steps_frame,
-            text="2. Скачать текст",
+            text="2. Скачать текст, опросы и тесты",
             state="disabled",
             width=210,
             command=self._on_start_text_download,
@@ -440,7 +440,12 @@ class MainWindow(ctk.CTk):
 
             elif event_type == "download_finished":
                 report = payload[0]
-                status_summary = f"Готово: {report.total_downloaded} уроков, {report.total_errors} ошибок"
+                status_summary = (
+                    f"Готово: {report.lessons_written} уроков, "
+                    f"{report.polls_written} опросов, "
+                    f"{report.quizzes_written} тестов, "
+                    f"{report.total_errors} ошибок"
+                )
                 self.progress_label.configure(text=status_summary)
                 self.log_panel.log(f"Загрузка завершена! {status_summary}")
                 for p in report.downloaded:
