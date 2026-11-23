@@ -7,6 +7,7 @@ from pathlib import Path
 from tkinter import filedialog
 
 import customtkinter as ctk
+import httpx
 
 from getdump.auth.session import (
     build_session,
@@ -16,6 +17,8 @@ from getdump.auth.session import (
 )
 from getdump.config import COOKIE_FILE_PATH, DEFAULT_DOWNLOAD_DIR
 from getdump.crawler.course_parser import scan_course
+from getdump.crawler.models import Course
+from getdump.downloader.orchestrator import run_text_download
 from getdump.gui.course_tree import CourseTreePanel, build_tree_data
 from getdump.gui.log_panel import LogPanel
 
@@ -35,6 +38,11 @@ class MainWindow(ctk.CTk):
         # Queue for thread-safe worker communication
         self.queue: queue.Queue = queue.Queue()
         self._worker_thread: threading.Thread | None = None
+        self._is_working: bool = False
+
+        # Current session and scanned course state
+        self._session: httpx.Client | None = None
+        self._current_course: Course | None = None
 
         # Configure responsive grid
         self.grid_columnconfigure(0, weight=1)
@@ -104,7 +112,7 @@ class MainWindow(ctk.CTk):
         self.browse_cookie_btn.grid(row=2, column=2, padx=(0, 10), pady=(4, 8))
 
     def _init_step_controls(self) -> None:
-        """Initialize step 1 (login & scan), step 2, and status labels."""
+        """Initialize step 1 (login & scan), step 2 (download text), and status labels."""
         steps_frame = ctk.CTkFrame(self)
         steps_frame.grid(row=1, column=0, sticky="ew", padx=14, pady=4)
         steps_frame.grid_columnconfigure(1, weight=1)
@@ -127,14 +135,15 @@ class MainWindow(ctk.CTk):
         )
         self.auth_status_label.grid(row=0, column=1, padx=10, pady=6, sticky="w")
 
-        # Step 2: Scan (disabled on stage 1B)
-        self.scan_btn = ctk.CTkButton(
+        # Step 2: Download text (enabled when lessons are selected)
+        self.download_text_btn = ctk.CTkButton(
             steps_frame,
-            text="2. Сканировать курс",
+            text="2. Скачать текст",
             state="disabled",
             width=210,
+            command=self._on_start_text_download,
         )
-        self.scan_btn.grid(row=1, column=0, padx=10, pady=(0, 6), sticky="w")
+        self.download_text_btn.grid(row=1, column=0, padx=10, pady=(0, 6), sticky="w")
 
         self.scan_status_label = ctk.CTkLabel(
             steps_frame,
@@ -154,22 +163,25 @@ class MainWindow(ctk.CTk):
         )
         tree_label.grid(row=3, column=0, sticky="w", padx=16, pady=(6, 2))
 
-        self.tree_panel = CourseTreePanel(self)
+        self.tree_panel = CourseTreePanel(
+            self,
+            on_selection_change=self._update_download_button_state,
+        )
         self.tree_panel.grid(row=4, column=0, sticky="nsew", padx=14, pady=2)
 
     def _init_download_controls(self) -> None:
-        """Initialize step 3 download button and progress indicators (disabled)."""
+        """Initialize step 3 download button and progress indicators (media: disabled)."""
         download_frame = ctk.CTkFrame(self)
         download_frame.grid(row=5, column=0, sticky="ew", padx=14, pady=6)
         download_frame.grid_columnconfigure(1, weight=1)
 
-        self.download_btn = ctk.CTkButton(
+        self.download_media_btn = ctk.CTkButton(
             download_frame,
-            text="3. Скачать выбранное",
+            text="3. Скачать всё медиа",
             state="disabled",
             width=210,
         )
-        self.download_btn.grid(row=0, column=0, padx=10, pady=8, sticky="w")
+        self.download_media_btn.grid(row=0, column=0, padx=10, pady=8, sticky="w")
 
         self.progress_label = ctk.CTkLabel(
             download_frame,
@@ -187,6 +199,17 @@ class MainWindow(ctk.CTk):
         """Initialize bottom log output panel."""
         self.log_panel = LogPanel(self)
         self.log_panel.grid(row=7, column=0, sticky="ew", padx=14, pady=(2, 10))
+
+    def _update_download_button_state(self) -> None:
+        """Update the enabled/disabled state of the '2. Скачать текст' button."""
+        if (
+            self._current_course
+            and self.tree_panel.has_selected_lessons()
+            and not self._is_working
+        ):
+            self.download_text_btn.configure(state="normal")
+        else:
+            self.download_text_btn.configure(state="disabled")
 
     def _on_browse_directory(self) -> None:
         """Open a directory selection dialog and update download directory input."""
@@ -214,6 +237,9 @@ class MainWindow(ctk.CTk):
 
     def _on_start_login_scan(self) -> None:
         """Handle click on '1. Войти и просканировать' in a non-blocking background thread."""
+        if self._is_working:
+            return
+
         url = self.url_entry.get().strip()
         cookie_path = self.cookie_entry.get().strip()
 
@@ -229,23 +255,21 @@ class MainWindow(ctk.CTk):
             )
             return
 
-        # Disable button during scan workflow
+        self._is_working = True
         self.login_btn.configure(state="disabled")
+        self.download_text_btn.configure(state="disabled")
         self.auth_status_label.configure(
             text="статус входа: ● проверка...",
             text_color="#f39c12",
         )
         self.log_panel.log(f"Запуск входа и сканирования для: {url}")
 
-        # Start background thread
         self._worker_thread = threading.Thread(
             target=self._run_scan_worker,
             args=(url, cookie_path),
             daemon=True,
         )
         self._worker_thread.start()
-
-        # Schedule queue processing
         self.after(50, self._process_queue)
 
     def _run_scan_worker(self, url: str, cookie_path: str) -> None:
@@ -291,17 +315,75 @@ class MainWindow(ctk.CTk):
                     f"найдено: {len(course.sections)} разделов, {total_lessons} уроков.",
                 )
             )
-            self.queue.put(("scan_result", course))
+            self.queue.put(("scan_result", course, session))
 
         except Exception as exc:
             logger.exception("Unexpected error in scan worker: %s", exc)
             self.queue.put(("log", f"Ошибка: {exc}"))
             self.queue.put(("auth_result", False, f"Ошибка сети: {exc}"))
         finally:
-            self.queue.put(("finished", None))
+            self.queue.put(("scan_finished", None))
+
+    def _on_start_text_download(self) -> None:
+        """Handle click on '2. Скачать текст' in a non-blocking background thread."""
+        if self._is_working:
+            return
+
+        if not self._current_course:
+            self.log_panel.log("Ошибка: курс не просканирован.")
+            return
+
+        selected_ids = self.tree_panel.get_selected_lesson_ids()
+        if not selected_ids:
+            self.log_panel.log("Предупреждение: не выбрано ни одного урока для скачивания.")
+            return
+
+        output_dir = Path(self.dir_entry.get().strip() or DEFAULT_DOWNLOAD_DIR)
+
+        self._is_working = True
+        self.login_btn.configure(state="disabled")
+        self.download_text_btn.configure(state="disabled")
+        self.progress_bar.set(0.0)
+        self.progress_label.configure(
+            text=f"0/{len(selected_ids)} уроков (запуск скачивания текста...)"
+        )
+        self.log_panel.log(
+            f"Запуск скачивания текста: {len(selected_ids)} уроков в '{output_dir}'"
+        )
+
+        self._worker_thread = threading.Thread(
+            target=self._run_download_worker,
+            args=(selected_ids, output_dir),
+            daemon=True,
+        )
+        self._worker_thread.start()
+        self.after(50, self._process_queue)
+
+    def _run_download_worker(self, selected_ids: list[str], output_dir: Path) -> None:
+        """Worker executing text download in background thread."""
+        try:
+            client = self._session or httpx.Client(follow_redirects=True)
+
+            def progress_callback(cur: int, tot: int, title: str) -> None:
+                self.queue.put(("download_progress", cur, tot, title))
+
+            report = run_text_download(
+                client=client,
+                course=self._current_course,
+                selected_lesson_ids=selected_ids,
+                output_root=output_dir,
+                progress_cb=progress_callback,
+            )
+            self.queue.put(("download_finished", report))
+
+        except Exception as exc:
+            logger.exception("Unexpected error in download worker: %s", exc)
+            self.queue.put(("log", f"Ошибка при скачивании текста: {exc}"))
+        finally:
+            self.queue.put(("download_done_signal", None))
 
     def _process_queue(self) -> None:
-        """Process messages from background worker on the Tkinter main thread."""
+        """Process messages from background workers on the Tkinter main thread."""
         finished = False
         while True:
             try:
@@ -335,6 +417,11 @@ class MainWindow(ctk.CTk):
 
             elif event_type == "scan_result":
                 course = payload[0]
+                session = payload[1] if len(payload) > 1 else None
+                self._current_course = course
+                if session is not None:
+                    self._session = session
+
                 total_lessons = sum(len(s.lessons) for s in course.sections)
                 self.scan_status_label.configure(
                     text=f"найдено: {len(course.sections)} разделов, {total_lessons} уроков",
@@ -342,14 +429,36 @@ class MainWindow(ctk.CTk):
                 )
                 tree_data = build_tree_data(course)
                 self.tree_panel.populate(tree_data)
+                self._update_download_button_state()
 
-            elif event_type == "finished":
+            elif event_type == "download_progress":
+                cur, tot, title = payload
+                ratio = cur / tot if tot > 0 else 0.0
+                self.progress_bar.set(ratio)
+                self.progress_label.configure(text=f"{cur}/{tot} уроков: {title}")
+                self.log_panel.log(f"[{cur}/{tot}] Скачан текст: {title}")
+
+            elif event_type == "download_finished":
+                report = payload[0]
+                status_summary = f"Готово: {report.total_downloaded} уроков, {report.total_errors} ошибок"
+                self.progress_label.configure(text=status_summary)
+                self.log_panel.log(f"Загрузка завершена! {status_summary}")
+                for p in report.downloaded:
+                    self.log_panel.log(f"  Сохранено: {p}")
+                for lesson_title, err in report.errors:
+                    self.log_panel.log(f"  Ошибка в '{lesson_title}': {err}")
+
+            elif event_type in ("scan_finished", "download_done_signal"):
                 finished = True
+                self._is_working = False
                 self.login_btn.configure(state="normal")
+                self._update_download_button_state()
 
         if not finished and self._worker_thread and self._worker_thread.is_alive():
             self.after(50, self._process_queue)
         elif not finished and not self.queue.empty():
             self.after(50, self._process_queue)
         elif finished:
+            self._is_working = False
             self.login_btn.configure(state="normal")
+            self._update_download_button_state()

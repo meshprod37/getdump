@@ -1,6 +1,7 @@
 """Widget and data builder for the course structure tree with checkboxes."""
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -65,10 +66,11 @@ def build_tree_data(course: Course) -> list[TreeNode]:
 class CourseTreePanel(ctk.CTkScrollableFrame):
     """Panel displaying sections and lessons of the course with selection checkboxes."""
 
-    def __init__(self, master, **kwargs):
+    def __init__(self, master, on_selection_change: Callable[[], None] | None = None, **kwargs):
         super().__init__(master, **kwargs)
 
         self.grid_columnconfigure(0, weight=1)
+        self.on_selection_change = on_selection_change
 
         self._tree_data: list[TreeNode] = []
         self._section_vars: dict[str, ctk.BooleanVar] = {}
@@ -97,6 +99,8 @@ class CourseTreePanel(ctk.CTkScrollableFrame):
 
         if not tree_nodes:
             self.empty_label.grid(row=0, column=0, pady=40, padx=20)
+            if self.on_selection_change:
+                self.on_selection_change()
             return
 
         self.empty_label.grid_forget()
@@ -132,6 +136,9 @@ class CourseTreePanel(ctk.CTkScrollableFrame):
                 self._widgets.append(les_checkbox)
                 current_row += 1
 
+        if self.on_selection_change:
+            self.on_selection_change()
+
     def _on_section_toggled(self, section_id: str) -> None:
         """When section checkbox is toggled, update all its child lessons."""
         sec_var = self._section_vars.get(section_id)
@@ -146,6 +153,9 @@ class CourseTreePanel(ctk.CTkScrollableFrame):
                     if les_var is not None:
                         les_var.set(is_checked)
                 break
+
+        if self.on_selection_change:
+            self.on_selection_change()
 
     def _on_lesson_toggled(self, section_id: str) -> None:
         """When a lesson is toggled, update the parent section checkbox state."""
@@ -163,6 +173,13 @@ class CourseTreePanel(ctk.CTkScrollableFrame):
                 if child_states:
                     sec_var.set(all(child_states))
                 break
+
+        if self.on_selection_change:
+            self.on_selection_change()
+
+    def has_selected_lessons(self) -> bool:
+        """Return True if at least one lesson checkbox is currently checked."""
+        return any(var.get() for var in self._lesson_vars.values())
 
     def get_selected_lesson_ids(self) -> list[str]:
         """Return IDs of all currently checked lessons."""
@@ -188,6 +205,8 @@ class CourseTreePanel(ctk.CTkScrollableFrame):
             var.set(True)
         for var in self._lesson_vars.values():
             var.set(True)
+        if self.on_selection_change:
+            self.on_selection_change()
 
     def deselect_all(self) -> None:
         """Uncheck all sections and lessons."""
@@ -195,3 +214,5 @@ class CourseTreePanel(ctk.CTkScrollableFrame):
             var.set(False)
         for var in self._lesson_vars.values():
             var.set(False)
+        if self.on_selection_change:
+            self.on_selection_change()
