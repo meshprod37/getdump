@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+ENV/
+
+# Build and Distribution
+build/
+dist/
+*.spec
+*.egg-info/
+.eggs/
+
+# IDE and Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Testing and Linters
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Logs and temporary files
+*.log
+cookies*.txt
+temp/
+scratch/
