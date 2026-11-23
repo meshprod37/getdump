@@ -1,4 +1,4 @@
-"""Download orchestration engine for coordinating lesson text saving."""
+"""Download orchestration engine for coordinating lesson text, polls, and quizzes saving."""
 
 import logging
 import time
@@ -8,11 +8,22 @@ from pathlib import Path
 
 import httpx
 
-from getdump.config import DEFAULT_LESSON_FILENAME, REQUEST_DELAY_SEC
+from getdump.config import (
+    DEFAULT_LESSON_FILENAME,
+    DEFAULT_POLLS_FILENAME,
+    DEFAULT_TESTS_FILENAME,
+    REQUEST_DELAY_SEC,
+)
 from getdump.crawler.lesson_fetcher import fetch_lesson_page
 from getdump.crawler.models import Course, Lesson
 from getdump.downloader.file_downloader import write_text_file
 from getdump.downloader.naming import format_numbered_name, sanitize_name
+from getdump.extractors.quiz_extractor import (
+    parse_poll,
+    parse_quiz,
+    render_poll_md,
+    render_quiz_md,
+)
 from getdump.extractors.text_extractor import extract_content_blocks
 from getdump.storage.layout import plan_course_dirs
 
@@ -26,6 +37,8 @@ class DownloadReport:
     downloaded: list[Path] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     errors: list[tuple[str, str]] = field(default_factory=list)
+    polls_written: int = 0
+    quizzes_written: int = 0
 
     @property
     def total_downloaded(self) -> int:
@@ -51,13 +64,18 @@ def run_text_download(
     output_root: Path | str,
     progress_cb: Callable[[int, int, str], None] | None = None,
     lesson_filename: str = DEFAULT_LESSON_FILENAME,
+    polls_filename: str = DEFAULT_POLLS_FILENAME,
+    tests_filename: str = DEFAULT_TESTS_FILENAME,
 ) -> DownloadReport:
-    """Download text of selected lessons into planned course directory hierarchy.
+    """Download text, polls, and quizzes of selected lessons into planned course directories.
 
     - Iterates over lessons in course order.
     - Fetches lesson page and extracts content blocks.
-    - Concatenates text blocks, placing placeholders for poll and test blocks.
-    - Writes to planned course directories atomically.
+    - Text blocks are concatenated into lesson_dir / 'урок.md' without poll/quiz placeholders.
+    - Poll blocks are parsed into lesson_dir / 'опросы.md' (if polls >= 1).
+    - Quiz blocks are parsed into lesson_dir / 'тесты.md' (if quizzes >= 1).
+    - If a poll/quiz fails to parse, an informative note is left in 'урок.md' and recorded as an error.
+    - If there are no polls or quizzes, empty files are NOT created.
     - Invokes progress_cb(current, total, lesson_title) after each lesson.
     - Tolerates lesson errors without aborting the overall process.
     """
@@ -80,7 +98,7 @@ def run_text_download(
 
     total = len(target_lessons)
     logger.info(
-        "Starting text download for %d lessons in course '%s'",
+        "Starting text, poll, and quiz download for %d lessons in course '%s'",
         total,
         course.title,
     )
@@ -103,20 +121,32 @@ def run_text_download(
             lesson.blocks = blocks
 
             md_parts: list[str] = [f"# {lesson.title}\n"]
+            polls_parts: list[str] = []
+            quizzes_parts: list[str] = []
+
             for block in blocks:
                 if block.kind == "text":
                     if block.content:
                         md_parts.append(block.content)
+
                 elif block.kind == "poll":
-                    desc = f" ({block.title})" if block.title and block.title != "Опрос" else ""
-                    md_parts.append(f"> [Опрос{desc} — будет скачан на следующем этапе]")
+                    poll_data = parse_poll(block.html or block.content or "")
+                    if poll_data:
+                        polls_parts.append(render_poll_md(poll_data))
+                    else:
+                        md_parts.append("> [Опрос: не удалось разобрать]")
+                        report.errors.append((lesson.title, "Не удалось разобрать блок опроса"))
+
                 elif block.kind in ("quiz", "test"):
-                    desc = f" ({block.title})" if block.title and block.title != "Тест" else ""
-                    md_parts.append(f"> [Тест{desc} — будет скачан на следующем этапе]")
+                    quiz_data = parse_quiz(block.html or block.content or "")
+                    if quiz_data:
+                        quizzes_parts.append(render_quiz_md(quiz_data))
+                    else:
+                        md_parts.append("> [Тест: не удалось разобрать]")
+                        report.errors.append((lesson.title, "Не удалось разобрать блок теста"))
+
                 else:
                     md_parts.append(f"> [{block.kind}: {block.title}]")
-
-            full_markdown = "\n\n".join(md_parts).strip() + "\n"
 
             # Resolve target directory
             lesson_dir = lesson_paths.get(lesson.id)
@@ -124,9 +154,27 @@ def run_text_download(
                 raw_lesson_name = format_numbered_name(lesson.order, lesson.title)
                 lesson_dir = output_path / sanitize_name(course.title) / sanitize_name(raw_lesson_name)
 
+            # 1. Write lesson text (урок.md)
+            full_markdown = "\n\n".join(md_parts).strip() + "\n"
             target_file = lesson_dir / lesson_filename
-            written_path = write_text_file(target_file, full_markdown)
-            report.downloaded.append(written_path)
+            written_lesson_path = write_text_file(target_file, full_markdown)
+            report.downloaded.append(written_lesson_path)
+
+            # 2. Write polls if any (опросы.md)
+            if polls_parts:
+                polls_md = "\n\n---\n\n".join(polls_parts).strip() + "\n"
+                polls_file = lesson_dir / polls_filename
+                written_polls_path = write_text_file(polls_file, polls_md)
+                report.downloaded.append(written_polls_path)
+                report.polls_written += 1
+
+            # 3. Write quizzes if any (тесты.md)
+            if quizzes_parts:
+                quizzes_md = "\n\n---\n\n".join(quizzes_parts).strip() + "\n"
+                tests_file = lesson_dir / tests_filename
+                written_quiz_path = write_text_file(tests_file, quizzes_md)
+                report.downloaded.append(written_quiz_path)
+                report.quizzes_written += 1
 
             if REQUEST_DELAY_SEC > 0 and idx < total:
                 time.sleep(REQUEST_DELAY_SEC)
@@ -140,8 +188,10 @@ def run_text_download(
                 progress_cb(idx, total, lesson.title)
 
     logger.info(
-        "Text download complete: %d downloaded, %d errors, %d skipped",
+        "Download complete: %d files written (%d polls, %d quizzes), %d errors, %d skipped",
         report.total_downloaded,
+        report.polls_written,
+        report.quizzes_written,
         report.total_errors,
         report.total_skipped,
     )
