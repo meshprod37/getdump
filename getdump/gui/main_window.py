@@ -9,6 +9,7 @@ from tkinter import filedialog
 import customtkinter as ctk
 import httpx
 
+from getdump import __version__
 from getdump.auth.session import (
     build_session,
     check_auth,
@@ -31,7 +32,7 @@ class MainWindow(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("GetDump")
+        self.title(f"GetDump v{__version__}")
         self.geometry("860x720")
         self.minsize(740, 580)
 

@@ -2,13 +2,19 @@
 
 import sys
 
-from getdump.app import App
 
+def main() -> int:
+    """Run GetDump either in GUI mode (when invoked without arguments) or CLI mode."""
+    if len(sys.argv) > 1:
+        from getdump.cli import run_cli
 
-def main() -> None:
-    """Run the desktop application."""
+        return run_cli(sys.argv[1:])
+
+    from getdump.app import App
+
     app = App()
     app.run()
+    return 0
 
 
 if __name__ == "__main__":
