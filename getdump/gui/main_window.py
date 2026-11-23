@@ -135,10 +135,10 @@ class MainWindow(ctk.CTk):
         )
         self.auth_status_label.grid(row=0, column=1, padx=10, pady=6, sticky="w")
 
-        # Step 2: Download text (enabled when lessons are selected)
+        # Step 2: Download text and attachments (enabled when lessons are selected)
         self.download_text_btn = ctk.CTkButton(
             steps_frame,
-            text="2. Скачать текст, опросы и тесты",
+            text="2. Скачать текст и вложения",
             state="disabled",
             width=210,
             command=self._on_start_text_download,
@@ -510,14 +510,17 @@ class MainWindow(ctk.CTk):
                     f"Готово: {report.lessons_written} уроков, "
                     f"{report.polls_written} опросов, "
                     f"{report.quizzes_written} тестов, "
+                    f"{report.attachments_written} вложений, "
                     f"{report.total_errors} ошибок"
                 )
                 self.progress_label.configure(text=status_summary)
-                self.log_panel.log(f"Загрузка текста завершена! {status_summary}")
+                self.log_panel.log(f"Загрузка текста и вложений завершена! {status_summary}")
                 for p in report.downloaded:
                     self.log_panel.log(f"  Сохранено: {p}")
                 for lesson_title, err in report.errors:
                     self.log_panel.log(f"  Ошибка в '{lesson_title}': {err}")
+                if getattr(report, "manifest_path", None):
+                    self.log_panel.log(f"Манифест: {report.manifest_path}")
 
             elif event_type == "media_progress":
                 cur, tot, lesson_title, file_title = payload
@@ -547,6 +550,8 @@ class MainWindow(ctk.CTk):
                     self.log_panel.log(f"  Пропущено (уже существует): {p}")
                 for lesson_title, err in report.errors:
                     self.log_panel.log(f"  Ошибка в '{lesson_title}': {err}")
+                if getattr(report, "manifest_path", None):
+                    self.log_panel.log(f"Манифест: {report.manifest_path}")
 
             elif event_type in ("scan_finished", "download_done_signal", "media_done_signal"):
                 finished = True
