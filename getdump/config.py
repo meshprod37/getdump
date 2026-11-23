@@ -4,13 +4,32 @@ from pathlib import Path
 
 # Paths
 DEFAULT_DOWNLOAD_DIR: Path = Path.home() / "Downloads"
+DEFAULT_CONFIG_DIR: Path = Path.home() / ".getdump"
+COOKIE_FILE_PATH: Path = DEFAULT_CONFIG_DIR / "cookies.txt"
 
-# Authorization cookie names
-AUTH_COOKIE_NAMES: list[str] = ["session_id", "sid2", "gsid"]
+# Authorization
+AUTH_COOKIE_NAMES: list[str] = ["PHPSESSID5"]
+LOGIN_PATH_MARKER: str = "/cms/system/login"
+
+# Lesson URL patterns
+# Supported lesson URL formats:
+# a) query form: /teach/control/lesson/view?id={id} (optional prefix /pl)
+# b) path form:  /teach/control/lesson/view/id/{id} (optional prefix /pl)
+LESSON_URL_PATTERNS: list[str] = [
+    r"(?:/pl)?/teach/control/lesson/view/?\?(?:[^#]*\b)?id=(?P<id>\d+)",
+    r"(?:/pl)?/teach/control/lesson/view/id/(?P<id>\d+)",
+]
+
+# Probing lessons during scan
+SCAN_LESSONS_PROBE: int = 3
 
 # Rate limiting and network delays (seconds)
+REQUEST_DELAY_SEC: float = 1.0
 REQUEST_DELAY_MIN: float = 1.0
 REQUEST_DELAY_MAX: float = 2.0
+MAX_RETRIES: int = 3
+RETRY_BACKOFF_SEC: float = 1.5
+DEFAULT_TIMEOUT: float = 15.0
 
 # Media download concurrency
 MEDIA_PARALLEL_THREADS: int = 2
