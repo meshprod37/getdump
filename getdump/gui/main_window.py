@@ -1,13 +1,25 @@
 """Main GUI window for GetDump."""
 
+import logging
+import queue
+import threading
 from pathlib import Path
 from tkinter import filedialog
 
 import customtkinter as ctk
 
-from getdump.config import DEFAULT_DOWNLOAD_DIR
-from getdump.gui.course_tree import CourseTreePanel
+from getdump.auth.session import (
+    build_session,
+    check_auth,
+    extract_base_domain,
+    load_cookies,
+)
+from getdump.config import COOKIE_FILE_PATH, DEFAULT_DOWNLOAD_DIR
+from getdump.crawler.course_parser import scan_course
+from getdump.gui.course_tree import CourseTreePanel, build_tree_data
 from getdump.gui.log_panel import LogPanel
+
+logger = logging.getLogger(__name__)
 
 
 class MainWindow(ctk.CTk):
@@ -17,8 +29,12 @@ class MainWindow(ctk.CTk):
         super().__init__()
 
         self.title("GetDump")
-        self.geometry("820x680")
-        self.minsize(720, 560)
+        self.geometry("860x720")
+        self.minsize(740, 580)
+
+        # Queue for thread-safe worker communication
+        self.queue: queue.Queue = queue.Queue()
+        self._worker_thread: threading.Thread | None = None
 
         # Configure responsive grid
         self.grid_columnconfigure(0, weight=1)
@@ -32,18 +48,18 @@ class MainWindow(ctk.CTk):
         self._init_log_panel()
 
     def _init_header_inputs(self) -> None:
-        """Initialize course link and download directory inputs."""
+        """Initialize course link, download directory, and cookies.txt file inputs."""
         inputs_frame = ctk.CTkFrame(self)
         inputs_frame.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
         inputs_frame.grid_columnconfigure(1, weight=1)
 
-        # Course URL input
-        url_label = ctk.CTkLabel(inputs_frame, text="Ссылка на курс:", anchor="w")
+        # 1. Course URL input
+        url_label = ctk.CTkLabel(inputs_frame, text="Ссылка на курс / урок:", anchor="w")
         url_label.grid(row=0, column=0, sticky="w", padx=10, pady=(8, 4))
 
         self.url_entry = ctk.CTkEntry(
             inputs_frame,
-            placeholder_text="https://school.getcourse.ru/pl/teaching/...",
+            placeholder_text="https://school.getcourse.ru/teach/control/lesson/view?id=...",
         )
         self.url_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=(8, 4))
 
@@ -55,34 +71,51 @@ class MainWindow(ctk.CTk):
         )
         self.check_btn.grid(row=0, column=2, padx=(0, 10), pady=(8, 4))
 
-        # Download directory input
+        # 2. Download directory input
         dir_label = ctk.CTkLabel(inputs_frame, text="Папка загрузки:", anchor="w")
-        dir_label.grid(row=1, column=0, sticky="w", padx=10, pady=(4, 8))
+        dir_label.grid(row=1, column=0, sticky="w", padx=10, pady=4)
 
         self.dir_entry = ctk.CTkEntry(inputs_frame)
         self.dir_entry.insert(0, str(DEFAULT_DOWNLOAD_DIR))
-        self.dir_entry.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(4, 8))
+        self.dir_entry.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=4)
 
-        self.browse_btn = ctk.CTkButton(
+        self.browse_dir_btn = ctk.CTkButton(
             inputs_frame,
             text="Обзор…",
             width=90,
             command=self._on_browse_directory,
         )
-        self.browse_btn.grid(row=1, column=2, padx=(0, 10), pady=(4, 8))
+        self.browse_dir_btn.grid(row=1, column=2, padx=(0, 10), pady=4)
+
+        # 3. Cookies.txt input
+        cookie_label = ctk.CTkLabel(inputs_frame, text="Файл cookies.txt:", anchor="w")
+        cookie_label.grid(row=2, column=0, sticky="w", padx=10, pady=(4, 8))
+
+        self.cookie_entry = ctk.CTkEntry(inputs_frame)
+        self.cookie_entry.insert(0, str(COOKIE_FILE_PATH))
+        self.cookie_entry.grid(row=2, column=1, sticky="ew", padx=(0, 8), pady=(4, 8))
+
+        self.browse_cookie_btn = ctk.CTkButton(
+            inputs_frame,
+            text="Обзор…",
+            width=90,
+            command=self._on_browse_cookies,
+        )
+        self.browse_cookie_btn.grid(row=2, column=2, padx=(0, 10), pady=(4, 8))
 
     def _init_step_controls(self) -> None:
-        """Initialize step 1 (login) and step 2 (scan) controls."""
+        """Initialize step 1 (login & scan), step 2, and status labels."""
         steps_frame = ctk.CTkFrame(self)
         steps_frame.grid(row=1, column=0, sticky="ew", padx=14, pady=4)
         steps_frame.grid_columnconfigure(1, weight=1)
 
-        # Step 1: Login
+        # Step 1: Login and scan
         self.login_btn = ctk.CTkButton(
             steps_frame,
-            text="1. Открыть окно входа",
-            state="disabled",
-            width=180,
+            text="1. Войти и просканировать",
+            state="normal",
+            width=210,
+            command=self._on_start_login_scan,
         )
         self.login_btn.grid(row=0, column=0, padx=10, pady=6, sticky="w")
 
@@ -94,12 +127,12 @@ class MainWindow(ctk.CTk):
         )
         self.auth_status_label.grid(row=0, column=1, padx=10, pady=6, sticky="w")
 
-        # Step 2: Scan
+        # Step 2: Scan (disabled on stage 1B)
         self.scan_btn = ctk.CTkButton(
             steps_frame,
             text="2. Сканировать курс",
             state="disabled",
-            width=180,
+            width=210,
         )
         self.scan_btn.grid(row=1, column=0, padx=10, pady=(0, 6), sticky="w")
 
@@ -125,7 +158,7 @@ class MainWindow(ctk.CTk):
         self.tree_panel.grid(row=4, column=0, sticky="nsew", padx=14, pady=2)
 
     def _init_download_controls(self) -> None:
-        """Initialize step 3 download button and progress indicators."""
+        """Initialize step 3 download button and progress indicators (disabled)."""
         download_frame = ctk.CTkFrame(self)
         download_frame.grid(row=5, column=0, sticky="ew", padx=14, pady=6)
         download_frame.grid_columnconfigure(1, weight=1)
@@ -134,7 +167,7 @@ class MainWindow(ctk.CTk):
             download_frame,
             text="3. Скачать выбранное",
             state="disabled",
-            width=180,
+            width=210,
         )
         self.download_btn.grid(row=0, column=0, padx=10, pady=8, sticky="w")
 
@@ -156,7 +189,7 @@ class MainWindow(ctk.CTk):
         self.log_panel.grid(row=7, column=0, sticky="ew", padx=14, pady=(2, 10))
 
     def _on_browse_directory(self) -> None:
-        """Open a directory selection dialog and update the input field."""
+        """Open a directory selection dialog and update download directory input."""
         selected_dir = filedialog.askdirectory(
             initialdir=self.dir_entry.get() or str(DEFAULT_DOWNLOAD_DIR),
             title="Выберите папку для сохранения курса",
@@ -165,3 +198,158 @@ class MainWindow(ctk.CTk):
             self.dir_entry.delete(0, "end")
             self.dir_entry.insert(0, str(Path(selected_dir)))
             self.log_panel.log(f"Выбрана папка сохранения: {selected_dir}")
+
+    def _on_browse_cookies(self) -> None:
+        """Open a file selection dialog for cookies.txt."""
+        initial_dir = str(COOKIE_FILE_PATH.parent) if COOKIE_FILE_PATH.parent.exists() else str(Path.home())
+        selected_file = filedialog.askopenfilename(
+            initialdir=initial_dir,
+            title="Выберите файл cookies.txt",
+            filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
+        )
+        if selected_file:
+            self.cookie_entry.delete(0, "end")
+            self.cookie_entry.insert(0, str(Path(selected_file)))
+            self.log_panel.log(f"Выбран файл cookies: {selected_file}")
+
+    def _on_start_login_scan(self) -> None:
+        """Handle click on '1. Войти и просканировать' in a non-blocking background thread."""
+        url = self.url_entry.get().strip()
+        cookie_path = self.cookie_entry.get().strip()
+
+        if not url:
+            self.log_panel.log("Ошибка: укажите ссылку на курс или урок.")
+            return
+
+        if not cookie_path or not Path(cookie_path).is_file():
+            self.log_panel.log(f"Ошибка: файл cookies.txt не найден по пути: '{cookie_path}'")
+            self.auth_status_label.configure(
+                text="статус входа: ● Не авторизован — проверьте cookies.txt",
+                text_color="#e74c3c",
+            )
+            return
+
+        # Disable button during scan workflow
+        self.login_btn.configure(state="disabled")
+        self.auth_status_label.configure(
+            text="статус входа: ● проверка...",
+            text_color="#f39c12",
+        )
+        self.log_panel.log(f"Запуск входа и сканирования для: {url}")
+
+        # Start background thread
+        self._worker_thread = threading.Thread(
+            target=self._run_scan_worker,
+            args=(url, cookie_path),
+            daemon=True,
+        )
+        self._worker_thread.start()
+
+        # Schedule queue processing
+        self.after(50, self._process_queue)
+
+    def _run_scan_worker(self, url: str, cookie_path: str) -> None:
+        """Worker executing in background thread; communicates strictly via self.queue."""
+        try:
+            self.queue.put(("log", f"Чтение cookies из файла: {cookie_path}"))
+            cookies = load_cookies(cookie_path)
+            if not cookies:
+                self.queue.put(("log", "Предупреждение: в файле cookies не найдено записей."))
+                self.queue.put(("auth_result", False, "Не авторизован — проверьте cookies.txt"))
+                return
+
+            self.queue.put(("log", f"Загружено {len(cookies)} cookies. Определение базового домена..."))
+            base_domain = extract_base_domain(url)
+            if not base_domain:
+                self.queue.put(("log", "Ошибка: не удалось определить базовый домен из ссылки."))
+                self.queue.put(("auth_result", False, "Неверный формат ссылки"))
+                return
+
+            self.queue.put(("log", f"Базовый домен: {base_domain}"))
+            session = build_session(cookies, base_domain)
+
+            self.queue.put(("log", "Проверка авторизации на сервере..."))
+            auth_res = check_auth(session)
+
+            if not auth_res.ok:
+                self.queue.put(("log", f"Проверка входа не пройдена: {auth_res.detail}"))
+                self.queue.put(("auth_result", False, auth_res.detail))
+                return
+
+            self.queue.put(("log", f"{auth_res.detail}"))
+            self.queue.put(("auth_result", True, auth_res.detail))
+
+            # Proceed to scanning
+            self.queue.put(("log", f"Сканирование структуры курса: {url}"))
+            course = scan_course(session, url)
+
+            total_lessons = sum(len(s.lessons) for s in course.sections)
+            self.queue.put(
+                (
+                    "log",
+                    f"Сканирование завершено: '{course.title}', "
+                    f"найдено: {len(course.sections)} разделов, {total_lessons} уроков.",
+                )
+            )
+            self.queue.put(("scan_result", course))
+
+        except Exception as exc:
+            logger.exception("Unexpected error in scan worker: %s", exc)
+            self.queue.put(("log", f"Ошибка: {exc}"))
+            self.queue.put(("auth_result", False, f"Ошибка сети: {exc}"))
+        finally:
+            self.queue.put(("finished", None))
+
+    def _process_queue(self) -> None:
+        """Process messages from background worker on the Tkinter main thread."""
+        finished = False
+        while True:
+            try:
+                event_type, *payload = self.queue.get_nowait()
+            except queue.Empty:
+                break
+
+            if event_type == "log":
+                msg = payload[0] if payload else ""
+                self.log_panel.log(str(msg))
+
+            elif event_type == "auth_result":
+                ok = payload[0] if payload else False
+                detail = payload[1] if len(payload) > 1 else ""
+
+                if ok:
+                    self.auth_status_label.configure(
+                        text="статус входа: ● Вход выполнен",
+                        text_color="#2ecc71",
+                    )
+                elif "Ошибка сети" in str(detail):
+                    self.auth_status_label.configure(
+                        text=f"статус входа: ● {detail}",
+                        text_color="#e74c3c",
+                    )
+                else:
+                    self.auth_status_label.configure(
+                        text="статус входа: ● Не авторизован — проверьте cookies.txt",
+                        text_color="#e74c3c",
+                    )
+
+            elif event_type == "scan_result":
+                course = payload[0]
+                total_lessons = sum(len(s.lessons) for s in course.sections)
+                self.scan_status_label.configure(
+                    text=f"найдено: {len(course.sections)} разделов, {total_lessons} уроков",
+                    text_color="#2ecc71" if total_lessons > 0 else "gray",
+                )
+                tree_data = build_tree_data(course)
+                self.tree_panel.populate(tree_data)
+
+            elif event_type == "finished":
+                finished = True
+                self.login_btn.configure(state="normal")
+
+        if not finished and self._worker_thread and self._worker_thread.is_alive():
+            self.after(50, self._process_queue)
+        elif not finished and not self.queue.empty():
+            self.after(50, self._process_queue)
+        elif finished:
+            self.login_btn.configure(state="normal")
