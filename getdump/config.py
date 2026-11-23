@@ -6,6 +6,7 @@ from pathlib import Path
 DEFAULT_DOWNLOAD_DIR: Path = Path.home() / "Downloads"
 DEFAULT_CONFIG_DIR: Path = Path.home() / ".getdump"
 COOKIE_FILE_PATH: Path = DEFAULT_CONFIG_DIR / "cookies.txt"
+DEFAULT_LESSON_FILENAME: str = "урок.md"
 
 # Authorization
 AUTH_COOKIE_NAMES: list[str] = ["PHPSESSID5"]
@@ -40,3 +41,55 @@ DEFAULT_USER_AGENT: str = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/124.0.0.0 Safari/537.36"
 )
+
+# Content extraction selectors
+LESSON_CONTENT_SELECTORS: list[str] = [
+    ".lesson-content",
+    ".lesson-body",
+    ".content-wrapper",
+    ".training-content",
+    ".lesson-text",
+    ".page-content",
+    "[class*='lesson-content']",
+    "[class*='lesson-body']",
+    "[class*='lesson-text']",
+]
+
+UNWANTED_SELECTORS: list[str] = [
+    "script",
+    "style",
+    "nav",
+    "header",
+    "footer",
+    ".lesson-navigation",
+    ".training-tree",
+    ".course-tree",
+    ".lessons-list",
+    ".user-profile",
+    ".login-form",
+    "form[action*='login']",
+    ".comments-block",
+]
+
+POLL_SELECTORS: list[str] = [
+    ".poll-block",
+    ".quiz-poll",
+    "[data-poll]",
+    "[data-type='poll']",
+    "form.poll-form",
+    "[class*='poll-wrapper']",
+    "[class*='poll-container']",
+]
+
+TEST_SELECTORS: list[str] = [
+    ".test-block",
+    ".quiz-block",
+    ".testing-block",
+    "[data-test]",
+    "[data-quiz]",
+    "[data-type='test']",
+    "form.test-form",
+    "form.quiz-form",
+    "[class*='test-wrapper']",
+    "[class*='quiz-container']",
+]

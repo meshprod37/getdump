@@ -8,11 +8,22 @@ from typing import Literal
 class ContentBlock:
     """Один смысловой блок внутри урока, в порядке появления."""
 
-    kind: Literal["text", "video", "audio", "quiz", "poll", "attachment", "embed"]
+    kind: Literal["text", "video", "audio", "quiz", "poll", "test", "attachment", "embed"]
     title: str
     source_url: str | None = None
     html: str | None = None
     local_path: str | None = None
+    content: str | None = None
+
+    def __post_init__(self):
+        if self.content is not None and self.html is None:
+            self.html = self.content
+        elif self.html is not None and self.content is None:
+            self.content = self.html
+
+    @property
+    def type(self) -> str:
+        return self.kind
 
 
 @dataclass
