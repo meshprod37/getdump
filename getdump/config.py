@@ -9,6 +9,41 @@ COOKIE_FILE_PATH: Path = DEFAULT_CONFIG_DIR / "cookies.txt"
 DEFAULT_LESSON_FILENAME: str = "урок.md"
 DEFAULT_POLLS_FILENAME: str = "опросы.md"
 DEFAULT_TESTS_FILENAME: str = "тесты.md"
+DEFAULT_MANIFEST_FILENAME: str = "структура.md"
+
+# Attachments
+ATTACHMENT_EXTENSIONS: list[str] = [
+    "pdf",
+    "doc",
+    "docx",
+    "xls",
+    "xlsx",
+    "ppt",
+    "pptx",
+    "zip",
+    "rar",
+    "7z",
+    "txt",
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "csv",
+]
+
+ATTACHMENT_URL_MARKERS: list[str] = [
+    "/files/",
+    "/file/",
+    "/download/",
+    "/cms/files/",
+    "/pl/files/",
+    "action=download",
+    "download=1",
+    "download=true",
+    "download=",
+]
+
+MAX_ATTACHMENT_MB: int = 500
 
 # Authorization
 AUTH_COOKIE_NAMES: list[str] = ["PHPSESSID5"]
