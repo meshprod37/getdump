@@ -5,7 +5,8 @@ from pathlib import Path
 import httpx
 
 from getdump.crawler.course_parser import scan_course
-from getdump.downloader.orchestrator import run_text_download
+from getdump.downloader.media_downloader import MediaDownloader, MediaResult
+from getdump.downloader.orchestrator import run_media_download, run_text_download
 
 HTML_COURSE_PAGE = """<!DOCTYPE html>
 <html>
@@ -346,3 +347,109 @@ def test_download_filters_unselected_lessons(tmp_path: Path):
     assert (course_dir / "01_Раздел 1" / "01_Урок 1" / "урок.md").exists()
     assert not (course_dir / "01_Раздел 1" / "02_Урок 2").exists()
     assert (course_dir / "02_Раздел 2" / "01_Урок 3" / "урок.md").exists()
+
+
+def test_run_media_download_workflow(tmp_path: Path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=HTML_COURSE_PAGE)
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.Client(
+        base_url="https://school.getcourse.ru",
+        transport=transport,
+        follow_redirects=True,
+    )
+
+    course = scan_course(
+        client,
+        "https://school.getcourse.ru/teach/control/training/view/id/1",
+        probe_count=0,
+    )
+
+    class StubMediaDownloader(MediaDownloader):
+        def download_lesson_media(
+            self,
+            lesson_url: str,
+            media_dir: Path,
+            progress_cb=None,
+        ) -> MediaResult:
+            media_dir.mkdir(parents=True, exist_ok=True)
+            if "id=101" in lesson_url:
+                # Lesson 1: Successfully downloads new file
+                file1 = media_dir / "video1.mp4"
+                file1.write_bytes(b"data1")
+                if progress_cb:
+                    progress_cb({"filename": str(file1)})
+                return MediaResult(ok=True, files=[file1], skipped=False)
+            elif "id=102" in lesson_url:
+                # Lesson 2: Already downloaded file (skipped)
+                file2 = media_dir / "video2.mp4"
+                file2.write_bytes(b"data2")
+                return MediaResult(ok=True, files=[file2], skipped=True)
+            else:
+                # Lesson 3: Fails
+                return MediaResult(ok=False, files=[], error="Access denied")
+
+    progress_calls = []
+
+    def progress_cb(cur: int, tot: int, lesson_title: str, file_title: str) -> None:
+        progress_calls.append((cur, tot, lesson_title, file_title))
+
+    stub_downloader = StubMediaDownloader()
+    report = run_media_download(
+        client=client,
+        course=course,
+        selected_lesson_ids=["101", "102", "103"],
+        output_root=tmp_path,
+        progress_cb=progress_cb,
+        downloader=stub_downloader,
+    )
+
+    assert report.total_downloaded == 1
+    assert report.total_skipped == 1
+    assert report.total_errors == 1
+
+    assert report.downloaded == [
+        tmp_path / "Тестовый Курс" / "01_Раздел 1" / "01_Урок 1" / "media" / "video1.mp4"
+    ]
+    assert report.skipped == [
+        tmp_path / "Тестовый Курс" / "01_Раздел 1" / "02_Урок 2" / "media" / "video2.mp4"
+    ]
+    assert report.errors[0][0] == "Урок 3"
+    assert "Access denied" in report.errors[0][1]
+
+    # Verify progress callbacks were made
+    assert len(progress_calls) > 0
+    # Last call for lesson 1 contained the filename
+    lesson_1_calls = [c for c in progress_calls if c[2] == "Урок 1"]
+    assert any("video1.mp4" in c[3] for c in lesson_1_calls)
+
+
+def test_run_media_download_empty_selection(tmp_path: Path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=HTML_COURSE_PAGE)
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.Client(
+        base_url="https://school.getcourse.ru",
+        transport=transport,
+        follow_redirects=True,
+    )
+
+    course = scan_course(
+        client,
+        "https://school.getcourse.ru/teach/control/training/view/id/1",
+        probe_count=0,
+    )
+
+    report = run_media_download(
+        client=client,
+        course=course,
+        selected_lesson_ids=[],
+        output_root=tmp_path,
+    )
+
+    assert report.total_downloaded == 0
+    assert report.total_skipped == 0
+    assert report.total_errors == 0
+

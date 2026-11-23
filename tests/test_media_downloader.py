@@ -1,0 +1,239 @@
+"""Unit tests for MediaDownloader and existing media detection."""
+
+from pathlib import Path
+from typing import Any
+
+from getdump.downloader.media_downloader import (
+    MediaDownloader,
+    check_existing_media,
+)
+
+
+def test_check_existing_media_empty_or_nonexistent(tmp_path: Path) -> None:
+    non_existent = tmp_path / "does_not_exist"
+    assert check_existing_media(non_existent) == []
+
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+    assert check_existing_media(empty_dir) == []
+
+
+def test_check_existing_media_filters_incomplete_and_unwanted(tmp_path: Path) -> None:
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+
+    # Valid completed media files
+    completed_mp4 = media_dir / "video.mp4"
+    completed_mp4.write_bytes(b"content-mp4")
+    completed_mp3 = media_dir / "audio.mp3"
+    completed_mp3.write_bytes(b"content-mp3")
+    completed_mkv = media_dir / "movie.mkv"
+    completed_mkv.write_bytes(b"content-mkv")
+
+    # Incomplete files (.part or .ytdl neighbors)
+    incomplete_mp4 = media_dir / "incomplete.mp4"
+    incomplete_mp4.write_bytes(b"partial-data")
+    incomplete_part = media_dir / "incomplete.mp4.part"
+    incomplete_part.write_bytes(b"part")
+
+    ytdl_incomplete = media_dir / "stream.webm"
+    ytdl_incomplete.write_bytes(b"stream-data")
+    ytdl_marker = media_dir / "stream.webm.ytdl"
+    ytdl_marker.write_bytes(b"ytdl")
+
+    # Orphan .part file
+    orphan_part = media_dir / "orphan.part"
+    orphan_part.write_bytes(b"orphan")
+
+    # Zero-sized file
+    zero_mp4 = media_dir / "zero.mp4"
+    zero_mp4.write_bytes(b"")
+
+    # Non-media files
+    text_file = media_dir / "урок.md"
+    text_file.write_text("markdown text", encoding="utf-8")
+
+    result = check_existing_media(media_dir)
+    assert completed_mp4 in result
+    assert completed_mp3 in result
+    assert completed_mkv in result
+    assert incomplete_mp4 not in result
+    assert ytdl_incomplete not in result
+    assert orphan_part not in result
+    assert zero_mp4 not in result
+    assert text_file not in result
+    assert len(result) == 3
+
+
+def test_media_downloader_skip_when_already_exists(tmp_path: Path) -> None:
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    existing_video = media_dir / "already_downloaded.mp4"
+    existing_video.write_bytes(b"sample video bytes")
+
+    called = False
+
+    class MockYtdl:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            nonlocal called
+            called = True
+
+        def download(self, urls: list[str]) -> int:
+            return 0
+
+    downloader = MediaDownloader(ytdl_cls=MockYtdl)
+    result = downloader.download_lesson_media(
+        lesson_url="https://example.com/lesson/1",
+        media_dir=media_dir,
+    )
+
+    assert result.ok is True
+    assert result.skipped is True
+    assert result.files == [existing_video]
+    assert result.error is None
+    assert called is False
+
+
+def test_media_downloader_invokes_ytdl_with_options(tmp_path: Path) -> None:
+    media_dir = tmp_path / "media"
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    captured_opts: dict[str, Any] = {}
+    captured_urls: list[str] = []
+
+    class MockYtdl:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            nonlocal captured_opts
+            captured_opts = opts
+
+        def __enter__(self) -> "MockYtdl":
+            return self
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+            pass
+
+        def download(self, urls: list[str]) -> int:
+            captured_urls.extend(urls)
+            # Simulate hook
+            for hook in captured_opts.get("progress_hooks", []):
+                hook(
+                    {
+                        "status": "downloading",
+                        "filename": str(media_dir / "lecture.mp4"),
+                        "info_dict": {"title": "lecture"},
+                    }
+                )
+            # Create the downloaded file
+            created = media_dir / "lecture.mp4"
+            created.write_bytes(b"downloaded mp4 payload")
+            return 0
+
+    progress_events: list[dict[str, Any]] = []
+
+    def on_progress(d: dict[str, Any]) -> None:
+        progress_events.append(d)
+
+    downloader = MediaDownloader(cookiefile=cookie_file, ytdl_cls=MockYtdl)
+    lesson_url = "https://example.com/teach/control/lesson/view?id=42"
+    result = downloader.download_lesson_media(
+        lesson_url=lesson_url,
+        media_dir=media_dir,
+        progress_cb=on_progress,
+    )
+
+    assert result.ok is True
+    assert result.skipped is False
+    assert result.files == [media_dir / "lecture.mp4"]
+    assert result.error is None
+
+    assert captured_urls == [lesson_url]
+    assert captured_opts["noplaylist"] is True
+    assert captured_opts["ignoreerrors"] is True
+    assert captured_opts["format"] == "bestvideo*+bestaudio/best"
+    assert captured_opts["merge_output_format"] == "mp4"
+    assert captured_opts["cookiefile"] == str(cookie_file)
+    assert captured_opts["outtmpl"] == str(media_dir / "%(title)s.%(ext)s")
+    assert len(progress_events) == 1
+    assert progress_events[0]["filename"] == str(media_dir / "lecture.mp4")
+
+
+def test_media_downloader_handles_exception(tmp_path: Path) -> None:
+    media_dir = tmp_path / "media"
+
+    class FailingYtdl:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            pass
+
+        def download(self, urls: list[str]) -> int:
+            raise ConnectionResetError("Connection lost during media download")
+
+    downloader = MediaDownloader(ytdl_cls=FailingYtdl)
+    result = downloader.download_lesson_media(
+        lesson_url="https://example.com/lesson/broken",
+        media_dir=media_dir,
+    )
+
+    assert result.ok is False
+    assert result.skipped is False
+    assert result.files == []
+    assert "Connection lost during media download" in str(result.error)
+
+
+def test_media_downloader_handles_nonzero_exit_code(tmp_path: Path) -> None:
+    media_dir = tmp_path / "media"
+
+    class ErrorYtdl:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.logger = opts.get("logger")
+
+        def download(self, urls: list[str]) -> int:
+            if self.logger:
+                self.logger.error("No video stream found on this page")
+            return 1
+
+    downloader = MediaDownloader(ytdl_cls=ErrorYtdl)
+    result = downloader.download_lesson_media(
+        lesson_url="https://example.com/lesson/novideo",
+        media_dir=media_dir,
+    )
+
+    assert result.ok is False
+    assert result.skipped is False
+    assert result.files == []
+    assert "No video stream found" in str(result.error)
+
+
+def test_media_downloader_incomplete_part_triggers_redownload(tmp_path: Path) -> None:
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+
+    # Pre-existing incomplete download
+    video_file = media_dir / "webinar.mp4"
+    video_file.write_bytes(b"incomplete")
+    part_file = media_dir / "webinar.mp4.part"
+    part_file.write_bytes(b"part-data")
+
+    called = False
+
+    class MockYtdl:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            pass
+
+        def download(self, urls: list[str]) -> int:
+            nonlocal called
+            called = True
+            part_file.unlink()
+            video_file.write_bytes(b"fully downloaded video content")
+            return 0
+
+    downloader = MediaDownloader(ytdl_cls=MockYtdl)
+    result = downloader.download_lesson_media(
+        lesson_url="https://example.com/lesson/resume",
+        media_dir=media_dir,
+    )
+
+    assert called is True
+    assert result.ok is True
+    assert result.skipped is False
+    assert result.files == [video_file]
