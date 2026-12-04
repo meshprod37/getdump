@@ -41,12 +41,15 @@ jobs:
           - os: windows-latest
             artifact_name: getdump-win-x64
             binary_name: getdump-win-x64
+            extra_args: --hidden-import webview.platforms.edgechromium
           - os: macos-latest
             artifact_name: getdump-macos
             binary_name: getdump-macos
+            extra_args: ""
           - os: ubuntu-latest
             artifact_name: getdump-linux-x64
             binary_name: getdump-linux-x64
+            extra_args: ""
 
     steps:
       - name: Checkout code
@@ -71,11 +74,13 @@ jobs:
           --name ${{ matrix.binary_name }}
           --collect-data customtkinter
           --collect-all yt_dlp
+          --collect-all webview
           --hidden-import customtkinter
           --hidden-import lxml
           --hidden-import markdownify
           --hidden-import bs4
           --hidden-import httpx
+          ${{ matrix.extra_args }}
           getdump/__main__.py
 
       - name: Stage release folder
