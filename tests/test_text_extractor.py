@@ -1,5 +1,11 @@
 """Unit tests for HTML to Markdown content block extraction."""
 
+from pathlib import Path
+
+import httpx
+
+from getdump.crawler.models import Course, Lesson, Section
+from getdump.downloader.orchestrator import run_text_download
 from getdump.extractors.text_extractor import extract_content_blocks
 
 HTML_SIMPLE_TEXT = """<!DOCTYPE html>
@@ -155,3 +161,199 @@ def test_fallback_to_body_when_no_content_selectors_match():
     blocks = extract_content_blocks(html)
     assert len(blocks) == 1
     assert "Текст без специфических классов" in blocks[0].content
+
+
+def test_extract_three_sibling_containers_in_dom_order():
+    html = """<!DOCTYPE html>
+<html>
+<body>
+  <div class="lesson-wrapper">
+    <div class="lesson-content">
+      <h2>ОДНА ФАЗА - 48 BPM</h2>
+      <p>Описание первой карточки урока.</p>
+    </div>
+    <div class="lesson-body">
+      <h2>Дыхательный ритм</h2>
+      <p>Описание второй карточки урока.</p>
+    </div>
+    <div class="lesson-content">
+      <h2>После практики</h2>
+      <p>Рекомендации после выполнения задания.</p>
+    </div>
+  </div>
+</body>
+</html>
+"""
+    blocks = extract_content_blocks(html)
+    combined = "\n\n".join(b.content for b in blocks if b.kind == "text")
+
+    first = "ОДНА ФАЗА - 48 BPM"
+    second = "Дыхательный ритм"
+    third = "После практики"
+
+    assert first in combined
+    assert second in combined
+    assert third in combined
+    assert "Описание первой карточки урока." in combined
+    assert "Описание второй карточки урока." in combined
+    assert "Рекомендации после выполнения задания." in combined
+    assert combined.index(first) < combined.index(second) < combined.index(third)
+
+
+def test_nested_containers_do_not_duplicate_text():
+    html = """<!DOCTYPE html>
+<html>
+<body>
+  <div class="lesson-body">
+    <h2>Внешний контейнер</h2>
+    <p>Вводный текст внешнего блока.</p>
+    <div class="lesson-content">
+      <p>Уникальный вложенный абзац без дублирования.</p>
+    </div>
+    <p>Завершающий текст внешнего блока.</p>
+  </div>
+</body>
+</html>
+"""
+    blocks = extract_content_blocks(html)
+    combined = "\n\n".join(b.content for b in blocks if b.kind == "text")
+
+    assert combined.count("Уникальный вложенный абзац без дублирования.") == 1
+    assert combined.count("Внешний контейнер") == 1
+    assert "Завершающий текст внешнего блока." in combined
+
+
+def test_view_badges_breadcrumbs_and_completion_markers_removed():
+    html = """<!DOCTYPE html>
+<html>
+<body>
+  <nav aria-label="breadcrumb" class="breadcrumbs">
+    <a href="/course">Курс</a> / <span>Модуль 1</span>
+  </nav>
+  <div class="lesson-content">
+    <h2>
+      <span>Практика</span>
+      <span class="view-badge">просмотрено</span>
+      <span class="views-count">просмотрели 42</span>
+      <span class="lesson-passed">урок пройден</span>
+    </h2>
+    <span>просмотрено</span>
+    <p>Основной полезный текст урока.</p>
+  </div>
+</body>
+</html>
+"""
+    blocks = extract_content_blocks(html)
+    combined = "\n\n".join(b.content for b in blocks if b.kind == "text")
+
+    assert "## Практика" in combined
+    assert "Основной полезный текст урока." in combined
+    assert "просмотрено" not in combined.lower()
+    assert "просмотрели" not in combined.lower()
+    assert "урок пройден" not in combined.lower()
+    assert "Модуль 1" not in combined
+
+
+def test_heading_adjacent_spans_joined_with_spaces():
+    html = """<!DOCTYPE html>
+<html>
+<body>
+  <div class="lesson-content">
+    <h2><span>жизненной</span><span>силы</span><span>просмотрено</span><span>1 фаза</span></h2>
+    <p>Подробное описание фазы.</p>
+  </div>
+</body>
+</html>
+"""
+    blocks = extract_content_blocks(html)
+    combined = "\n\n".join(b.content for b in blocks if b.kind == "text")
+
+    assert "## жизненной силы 1 фаза" in combined
+    assert "жизненной силы" in combined
+    assert "силыпросмотрено" not in combined
+    assert "просмотрено" not in combined
+
+
+def test_h1_removed_from_content_and_title_comes_from_lesson_model(tmp_path: Path):
+    html = """<!DOCTYPE html>
+<html>
+<body>
+  <div class="lesson-content">
+    <h1><span>Заголовок со страницы</span><span class="view-badge">просмотрено</span></h1>
+    <h2>Раздел теории</h2>
+    <p>Содержимое урока без дубля заголовка.</p>
+  </div>
+</body>
+</html>
+"""
+    blocks = extract_content_blocks(html)
+    combined = "\n\n".join(b.content for b in blocks if b.kind == "text")
+    assert "Заголовок со страницы" not in combined
+    assert "## Раздел теории" in combined
+    assert "Содержимое урока без дубля заголовка." in combined
+
+    lesson_url = "https://school.example.com/teach/control/lesson/view?id=501"
+    course = Course(
+        id="c1",
+        title="Курс дыхания",
+        url="https://school.example.com/course",
+        sections=[
+            Section(
+                id="s1",
+                title="Модуль 1",
+                order=1,
+                lessons=[
+                    Lesson(
+                        id="501",
+                        title="Урок из модели курса",
+                        url=lesson_url,
+                        order=1,
+                    )
+                ],
+            )
+        ],
+    )
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, text=html))
+    with httpx.Client(transport=transport) as client:
+        run_text_download(client, course, ["501"], tmp_path)
+
+    lesson_md = (
+        tmp_path / "Курс дыхания" / "01_Модуль 1" / "01_Урок из модели курса" / "урок.md"
+    ).read_text(encoding="utf-8")
+    assert lesson_md.startswith("# Урок из модели курса\n")
+    assert "Заголовок со страницы" not in lesson_md
+    assert "## Раздел теории" in lesson_md
+
+
+def test_escalation_heuristic_on_sparse_container_pulls_parent_text():
+    html = """<!DOCTYPE html>
+<html>
+<body>
+  <div class="lesson-page-cards">
+    <div class="card-block">
+      <h2>ОДНА ФАЗА - 48 BPM</h2>
+      <p>Первый длинный теоретический блок с подробными инструкциями по выполнению практики.</p>
+    </div>
+    <div class="card-block">
+      <h2>Основная часть занятия</h2>
+      <p>Второй длинный блок текста с детальными пояснениями и шагами упражнения для ученика.</p>
+    </div>
+    <div class="lesson-content">
+      <h2>После практики</h2>
+      <p>Короткий итог.</p>
+    </div>
+  </div>
+</body>
+</html>
+"""
+    blocks = extract_content_blocks(html)
+    combined = "\n\n".join(b.content for b in blocks if b.kind == "text")
+
+    assert "ОДНА ФАЗА - 48 BPM" in combined
+    assert "Основная часть занятия" in combined
+    assert "После практики" in combined
+    assert (
+        combined.index("ОДНА ФАЗА - 48 BPM")
+        < combined.index("Основная часть занятия")
+        < combined.index("После практики")
+    )
