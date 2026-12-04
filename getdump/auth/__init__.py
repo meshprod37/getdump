@@ -5,8 +5,10 @@ from getdump.auth.session import (
     CookieEntry,
     build_session,
     check_auth,
+    detect_login,
     extract_base_domain,
     load_cookies,
+    open_login_window,
 )
 
 __all__ = [
@@ -14,6 +16,8 @@ __all__ = [
     "CookieEntry",
     "build_session",
     "check_auth",
+    "detect_login",
     "extract_base_domain",
     "load_cookies",
+    "open_login_window",
 ]

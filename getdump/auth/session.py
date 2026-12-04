@@ -1,7 +1,12 @@
-"""Session management, cookies parsing, and authentication checking."""
+"""Session management, cookies parsing, browser login window, and authentication checking."""
 
 import logging
-from dataclasses import dataclass
+import os
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from http.cookies import Morsel
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -17,6 +22,8 @@ from getdump.config import (
 
 logger = logging.getLogger(__name__)
 
+WEBVIEW2_DOWNLOAD_URL: str = "https://developer.microsoft.com/en-us/microsoft-edge/webview2/"
+
 
 @dataclass
 class AuthResult:
@@ -24,6 +31,7 @@ class AuthResult:
 
     ok: bool
     detail: str
+    client: httpx.Client | None = None
 
 
 @dataclass
@@ -43,6 +51,15 @@ class CookieEntry:
 
     def get(self, item: str, default: Any = None) -> Any:
         return getattr(self, item, default)
+
+
+@dataclass
+class _SessionCookieSpec:
+    name: str
+    value: str
+    domain: str
+    path: str = "/"
+    _fields: dict[str, Any] = field(default_factory=dict)
 
 
 def load_cookies(path: Path | str) -> list[CookieEntry]:
@@ -138,8 +155,118 @@ def extract_base_domain(user_url: str) -> str:
     return f"{scheme}://{netloc}".rstrip("/")
 
 
+def _normalize_host(value: str) -> str:
+    """Normalize a domain or URL to a lowercase hostname without leading dot or port."""
+    clean = value.strip()
+    if not clean:
+        return ""
+    if "://" in clean:
+        host = urlsplit(clean).hostname or ""
+    else:
+        host = clean.split("/", 1)[0].split(":", 1)[0]
+    return host.lstrip(".").lower()
+
+
+def _domain_matches(cookie_domain: str, target_domain: str) -> bool:
+    """Return True if *cookie_domain* applies to *target_domain*."""
+    if not target_domain:
+        return True
+    target_host = _normalize_host(target_domain)
+    if not target_host:
+        return True
+
+    raw_cookie = cookie_domain.strip().lower()
+    clean_cookie = raw_cookie.lstrip(".")
+    if not clean_cookie:
+        return True
+    if clean_cookie == target_host:
+        return True
+    if raw_cookie.startswith(".") and target_host.endswith(f".{clean_cookie}"):
+        return True
+    return False
+
+
+def _iter_cookie_records(cookie_snapshot: Any) -> list[dict[str, str]]:
+    """Normalize cookie snapshots (dict, SimpleCookie, list of dicts/Morsels) into records."""
+    if not cookie_snapshot:
+        return []
+
+    records: list[dict[str, str]] = []
+
+    if isinstance(cookie_snapshot, dict):
+        if "cookies" in cookie_snapshot and isinstance(cookie_snapshot["cookies"], (list, tuple, dict)):
+            return _iter_cookie_records(cookie_snapshot["cookies"])
+
+        if "name" in cookie_snapshot and "value" in cookie_snapshot:
+            name = str(cookie_snapshot.get("name", "")).strip()
+            if name:
+                records.append(
+                    {
+                        "name": name,
+                        "value": str(cookie_snapshot.get("value", "")),
+                        "domain": str(cookie_snapshot.get("domain", "")),
+                        "path": str(cookie_snapshot.get("path", "/") or "/"),
+                    }
+                )
+            return records
+
+        for key, val in cookie_snapshot.items():
+            if key == "target_domain":
+                continue
+            if isinstance(val, Morsel):
+                records.append(
+                    {
+                        "name": str(key),
+                        "value": str(val.value or ""),
+                        "domain": str(val.get("domain", "")),
+                        "path": str(val.get("path", "/") or "/"),
+                    }
+                )
+            elif isinstance(val, dict):
+                records.append(
+                    {
+                        "name": str(val.get("name") or key),
+                        "value": str(val.get("value", "")),
+                        "domain": str(val.get("domain", "")),
+                        "path": str(val.get("path", "/") or "/"),
+                    }
+                )
+            elif isinstance(val, str):
+                records.append({"name": str(key), "value": val, "domain": "", "path": "/"})
+        return records
+
+    if isinstance(cookie_snapshot, (list, tuple)):
+        for item in cookie_snapshot:
+            records.extend(_iter_cookie_records(item))
+
+    return records
+
+
+def detect_login(cookie_snapshot: dict[str, Any] | list[Any], target_domain: str = "") -> bool:
+    """Return True if *cookie_snapshot* contains a non-empty auth cookie for *target_domain*.
+
+    Pure function tested without a live webview window.
+    """
+    if not cookie_snapshot:
+        return False
+
+    effective_domain = target_domain
+    if not effective_domain and isinstance(cookie_snapshot, dict):
+        effective_domain = str(cookie_snapshot.get("target_domain", ""))
+
+    auth_names = set(AUTH_COOKIE_NAMES)
+    for record in _iter_cookie_records(cookie_snapshot):
+        name = record.get("name", "")
+        value = record.get("value", "")
+        domain = record.get("domain", "")
+        if name in auth_names and value and _domain_matches(domain, effective_domain):
+            return True
+
+    return False
+
+
 def build_session(
-    cookies: list[CookieEntry] | list[dict],
+    cookies: list[CookieEntry] | list[dict[str, Any]] | dict[str, Any],
     base_domain: str = "",
     transport: httpx.BaseTransport | None = None,
 ) -> httpx.Client:
@@ -159,13 +286,14 @@ def build_session(
     )
 
     base_host = urlsplit(base_domain).hostname or ""
+    cookie_list: list[Any] = _iter_cookie_records(cookies) if isinstance(cookies, dict) else list(cookies)
 
-    for cookie in cookies:
+    for cookie in cookie_list:
         if isinstance(cookie, dict):
-            name = cookie.get("name", "")
-            value = cookie.get("value", "")
-            domain = cookie.get("domain", "")
-            path = cookie.get("path", "/")
+            name = str(cookie.get("name", ""))
+            value = str(cookie.get("value", ""))
+            domain = str(cookie.get("domain", ""))
+            path = str(cookie.get("path", "/") or "/")
         else:
             name = cookie.name
             value = cookie.value
@@ -179,6 +307,117 @@ def build_session(
         client.cookies.set(name, value, domain=cookie_domain or None, path=path)
 
     return client
+
+
+def _is_headless_linux() -> bool:
+    """Return True on Linux when neither X11 DISPLAY nor Wayland display is available."""
+    return (
+        sys.platform.startswith("linux")
+        and not os.environ.get("DISPLAY")
+        and not os.environ.get("WAYLAND_DISPLAY")
+    )
+
+
+def open_login_window(
+    domain: str,
+    poll_interval: float = 1.0,
+    timeout_sec: float | None = None,
+) -> AuthResult:
+    """Open an embedded pywebview browser window on https://{domain} to capture session cookies.
+
+    Polls window cookies periodically using :func:`detect_login`. Once an auth cookie
+    from :data:`AUTH_COOKIE_NAMES` appears for the target domain, closes the window and
+    returns an :class:`AuthResult` with an initialized :class:`httpx.Client`.
+    Cookies stay strictly in memory and are never written to disk or logged.
+    """
+    target_url = extract_base_domain(domain)
+    if not target_url:
+        return AuthResult(ok=False, detail="Не указан корректный домен для окна входа")
+
+    if _is_headless_linux():
+        return AuthResult(
+            ok=False,
+            detail="Невозможно открыть окно входа в headless-окружении (нет дисплея): укажите --cookies.",
+        )
+
+    try:
+        import webview  # Imported strictly inside auth layer (§4)
+    except ImportError:
+        return AuthResult(
+            ok=False,
+            detail=(
+                "Компонент pywebview не установлен. Установите pywebview>=5 "
+                f"(и Microsoft Edge WebView2 Runtime на Windows: {WEBVIEW2_DOWNLOAD_URL}) "
+                "или укажите файл cookies.txt / --cookies."
+            ),
+        )
+
+    host = urlsplit(target_url).hostname or target_url
+    closed_event = threading.Event()
+    captured_cookies: list[dict[str, str]] = []
+
+    def _on_closed() -> None:
+        closed_event.set()
+
+    def _poll_loop(win: Any) -> None:
+        started = time.monotonic()
+        while not closed_event.is_set():
+            if timeout_sec is not None and (time.monotonic() - started) >= timeout_sec:
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+                closed_event.set()
+                break
+
+            try:
+                raw_cookies = win.get_cookies()
+            except Exception:
+                raw_cookies = []
+
+            records = _iter_cookie_records(raw_cookies)
+            snapshot = {rec["name"]: rec for rec in records if rec.get("name")}
+            if detect_login(snapshot, target_domain=host):
+                captured_cookies.extend(records)
+                closed_event.set()
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+                break
+
+            closed_event.wait(poll_interval)
+
+    try:
+        window = webview.create_window(
+            title=f"GetDump — Вход ({host})",
+            url=target_url,
+            width=980,
+            height=720,
+        )
+        if hasattr(window, "events") and hasattr(window.events, "closed"):
+            window.events.closed += _on_closed
+
+        try:
+            webview.start(_poll_loop, window, private_mode=True)
+        except TypeError:
+            webview.start(_poll_loop, window)
+    except Exception as exc:
+        logger.warning("Failed to open pywebview login window: %s", exc)
+        return AuthResult(
+            ok=False,
+            detail=(
+                f"Не удалось открыть окно входа ({exc}). На Windows установите "
+                f"Microsoft Edge WebView2 Runtime ({WEBVIEW2_DOWNLOAD_URL}) "
+                "или используйте файл cookies.txt / --cookies."
+            ),
+        )
+
+    if not captured_cookies:
+        return AuthResult(ok=False, detail="Окно входа закрыто до завершения авторизации")
+
+    session = build_session(captured_cookies, base_domain=target_url)
+    return AuthResult(ok=True, detail="Вход через окно выполнен", client=session)
 
 
 def check_auth(client: httpx.Client, base_domain: str | None = None) -> AuthResult:
