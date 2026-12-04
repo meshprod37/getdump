@@ -237,3 +237,35 @@ def test_media_downloader_incomplete_part_triggers_redownload(tmp_path: Path) ->
     assert result.ok is True
     assert result.skipped is False
     assert result.files == [video_file]
+
+
+def test_media_downloader_captures_logger_and_stderr_diagnostics(tmp_path: Path) -> None:
+    import sys
+
+    media_dir = tmp_path / "media"
+    log_lines: list[str] = []
+
+    class DiagnosticErrorYtdl:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.logger = opts["logger"]
+
+        def download(self, urls: list[str]) -> int:
+            self.logger.info("Extracting URL: https://school.getcourse.ru/teach/control/lesson/view?id=101")
+            self.logger.warning("Retrying request")
+            self.logger.error("Unsupported URL")
+            sys.stderr.write("stderr diagnostic line\n")
+            return 0  # Even if ignoreerrors=True yields 0, error must not be swallowed
+
+    downloader = MediaDownloader(ytdl_cls=DiagnosticErrorYtdl, log_cb=log_lines.append)
+    result = downloader.download_lesson_media(
+        lesson_url="https://school.getcourse.ru/teach/control/lesson/view?id=101",
+        media_dir=media_dir,
+    )
+
+    assert result.ok is False
+    assert "Unsupported URL" in str(result.error)
+    joined_logs = "\n".join(log_lines)
+    assert "Extracting URL:" in joined_logs
+    assert "Retrying request" in joined_logs
+    assert "Unsupported URL" in joined_logs
+    assert "stderr diagnostic line" in joined_logs

@@ -1,0 +1,95 @@
+"""Unit tests for direct audio/media URL extraction from lesson HTML."""
+
+from getdump.extractors.media_finder import MediaItem, extract_media_urls
+
+
+def test_extract_audio_src_and_source_tags():
+    html = """<!DOCTYPE html>
+<html>
+<body>
+  <div class="lesson-content">
+    <audio src="https://cdn.example.com/audio/intro.mp3" title="Вступление"></audio>
+    <audio controls data-title="1F/48/CL/voice">
+      <source src="/pl/files/voice_stream?id=48" type="audio/mpeg">
+    </audio>
+    <video controls>
+      <source src="https://cdn.example.com/video/clip.mp4" type="video/mp4">
+    </video>
+  </div>
+</body>
+</html>
+"""
+    items = extract_media_urls(html)
+    assert items == [
+        MediaItem(kind="audio", url="https://cdn.example.com/audio/intro.mp3", title="Вступление"),
+        MediaItem(kind="audio", url="/pl/files/voice_stream?id=48", title="1F/48/CL/voice"),
+    ]
+
+
+def test_extract_data_attributes_and_href_m4a_in_dom_order():
+    html = """<!DOCTYPE html>
+<html>
+<body>
+  <div class="lesson-content">
+    <div class="player" data-src="/media/first.mp3?token=abc" data-title="Первый трек"></div>
+    <a href="https://cdn.example.com/tracks/second.m4a">Второй трек</a>
+    <div data-audio-track="/media/third.ogg" alt="Третий трек"></div>
+    <audio src="/media/fourth.wav"></audio>
+  </div>
+</body>
+</html>
+"""
+    items = extract_media_urls(html)
+    assert items == [
+        MediaItem(kind="audio", url="/media/first.mp3?token=abc", title="Первый трек"),
+        MediaItem(kind="audio", url="https://cdn.example.com/tracks/second.m4a", title="Второй трек"),
+        MediaItem(kind="audio", url="/media/third.ogg", title="Третий трек"),
+        MediaItem(kind="audio", url="/media/fourth.wav", title="fourth.wav"),
+    ]
+
+
+def test_deduplicates_urls_preserving_first_occurrence_and_dom_order():
+    html = """<!DOCTYPE html>
+<html>
+<body>
+  <audio src="/audio/track1.mp3" title="Первое название"></audio>
+  <div data-src="/audio/track2.m4a" data-name="Второй"></div>
+  <a href="/audio/track1.mp3">Повторная ссылка</a>
+  <audio><source src="/audio/track2.m4a" title="Повторный source"></audio>
+</body>
+</html>
+"""
+    items = extract_media_urls(html)
+    assert items == [
+        MediaItem(kind="audio", url="/audio/track1.mp3", title="Первое название"),
+        MediaItem(kind="audio", url="/audio/track2.m4a", title="Второй"),
+    ]
+
+
+def test_ignores_junk_and_lesson_links():
+    html = """<!DOCTYPE html>
+<html>
+<body>
+  <a href="javascript:play('track.mp3')">JS link</a>
+  <a href="#section-audio.mp3">Anchor link</a>
+  <a href="mailto:user@example.com">Mail link</a>
+  <a href="/teach/control/lesson/view?id=99">Другой урок</a>
+  <div data-url="javascript:void(0)" data-file="#anchor"></div>
+  <audio src=""></audio>
+  <a href="https://cdn.example.com/valid/lesson_audio.mp3"></a>
+</body>
+</html>
+"""
+    items = extract_media_urls(html)
+    assert items == [
+        MediaItem(
+            kind="audio",
+            url="https://cdn.example.com/valid/lesson_audio.mp3",
+            title="lesson_audio.mp3",
+        )
+    ]
+
+
+def test_extract_media_urls_empty_html():
+    assert extract_media_urls("") == []
+    assert extract_media_urls("   \n\t ") == []

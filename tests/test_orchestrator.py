@@ -559,3 +559,220 @@ def test_attachment_download_in_run_text_download(tmp_path: Path, monkeypatch):
     assert "- Вложений: 1" in manifest_text
 
 
+def test_run_media_download_direct_audio_and_html_skip(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("getdump.downloader.orchestrator.REQUEST_DELAY_SEC", 0.0)
+
+    html_lesson_audio = """<!DOCTYPE html>
+    <html><body>
+      <div class="lesson-content">
+        <h2>1F/48/CL/voice</h2>
+        <audio src="/pl/files/voice_track.wav" title="1F_48_CL_voice.wav"></audio>
+        <a href="/pl/files/broken_audio.mp3">Битое аудио</a>
+      </div>
+    </body></html>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if "training" in path:
+            return httpx.Response(200, text=HTML_COURSE_PAGE)
+        if "id=101" in str(request.url):
+            return httpx.Response(200, text=html_lesson_audio)
+        if path == "/pl/files/voice_track.wav":
+            # Content-Type audio/mpeg must override .wav extension in URL/title
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "audio/mpeg"},
+                content=b"ID3-fake-mp3-bytes",
+            )
+        if path == "/pl/files/broken_audio.mp3":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                text="<html><body>Ошибка доступа</body></html>",
+            )
+        return httpx.Response(404, text="Not found")
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.Client(
+        base_url="https://school.getcourse.ru",
+        transport=transport,
+        follow_redirects=True,
+    )
+
+    course = scan_course(
+        client,
+        "https://school.getcourse.ru/teach/control/training/view/id/1",
+        probe_count=0,
+    )
+
+    ytdl_urls: list[str] = []
+
+    class NoVideoYtdl:
+        def __init__(self, opts: dict) -> None:
+            self.logger = opts.get("logger")
+
+        def download(self, urls: list[str]) -> int:
+            ytdl_urls.extend(urls)
+            if self.logger:
+                self.logger.info("No embedded video on page")
+            return 0
+
+    log_lines: list[str] = []
+    downloader = MediaDownloader(ytdl_cls=NoVideoYtdl, log_cb=log_lines.append)
+
+    report = run_media_download(
+        client=client,
+        course=course,
+        selected_lesson_ids=["101"],
+        output_root=tmp_path,
+        downloader=downloader,
+        log_cb=log_lines.append,
+    )
+
+    assert report.audio_files_written == 1
+    assert report.total_downloaded == 1
+    assert report.total_errors == 0
+
+    media_dir = tmp_path / "Тестовый Курс" / "01_Раздел 1" / "01_Урок 1" / "media"
+    mp3_files = list(media_dir.glob("*.mp3"))
+    assert len(mp3_files) == 1
+    assert mp3_files[0].name == "1F_48_CL_voice.mp3"
+    assert mp3_files[0].read_bytes() == b"ID3-fake-mp3-bytes"
+    assert not (media_dir / "Битое аудио.mp3").exists()
+    assert not any(f.suffix == ".html" for f in media_dir.iterdir())
+
+    assert ytdl_urls == ["https://school.getcourse.ru/teach/control/lesson/view?id=101"]
+    joined_logs = "\n".join(log_lines)
+    assert "прямых аудио найдено: 2" in joined_logs
+    assert "text/html" in joined_logs
+    assert "No embedded video on page" in joined_logs
+
+    # Re-run must skip without re-downloading
+    ytdl_urls.clear()
+    report_second = run_media_download(
+        client=client,
+        course=course,
+        selected_lesson_ids=["101"],
+        output_root=tmp_path,
+        downloader=downloader,
+        log_cb=log_lines.append,
+    )
+    assert report_second.total_downloaded == 0
+    assert report_second.audio_files_written == 0
+    assert len(report_second.skipped) == 1
+    assert ytdl_urls == []
+
+
+def test_run_media_download_audio_and_video_normalized_url_and_ytdlp_error(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr("getdump.downloader.orchestrator.REQUEST_DELAY_SEC", 0.0)
+
+    html_audio_lesson = """<!DOCTYPE html>
+    <html><body>
+      <div class="lesson-content">
+        <div class="audio" data-src="/files/practice.m4a" data-title="Практика"></div>
+      </div>
+    </body></html>
+    """
+    html_video_lesson = """<!DOCTYPE html>
+    <html><body>
+      <div class="lesson-content"><p>Видеоурок</p></div>
+    </body></html>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "training" in request.url.path:
+            return httpx.Response(200, text=HTML_COURSE_PAGE)
+        if "id=101" in url_str:
+            return httpx.Response(200, text=html_audio_lesson)
+        if "id/103" in url_str or "id=103" in url_str:
+            return httpx.Response(200, text=html_video_lesson)
+        if request.url.path == "/files/practice.m4a":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "audio/mp4"},
+                content=b"m4a-audio-data",
+            )
+        return httpx.Response(404, text="Not found")
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.Client(
+        base_url="https://school.getcourse.ru",
+        transport=transport,
+        follow_redirects=True,
+    )
+
+    course = scan_course(
+        client,
+        "https://school.getcourse.ru/teach/control/training/view/id/1",
+        probe_count=0,
+    )
+
+    captured_urls: list[str] = []
+
+    class MixedYtdl:
+        def __init__(self, opts: dict) -> None:
+            self.opts = opts
+            self.logger = opts.get("logger")
+
+        def download(self, urls: list[str]) -> int:
+            captured_urls.extend(urls)
+            url = urls[0]
+            if "id=101" in url:
+                return 0
+            # Lesson 3 had path-form URL in course, must be normalized to ?id=103
+            outtmpl = Path(self.opts["outtmpl"]).parent
+            video = outtmpl / "lesson3.mp4"
+            video.write_bytes(b"mp4-video-data")
+            return 0
+
+    log_lines: list[str] = []
+    downloader = MediaDownloader(ytdl_cls=MixedYtdl, log_cb=log_lines.append)
+
+    report = run_media_download(
+        client=client,
+        course=course,
+        selected_lesson_ids=["101", "103"],
+        output_root=tmp_path,
+        downloader=downloader,
+        log_cb=log_lines.append,
+    )
+
+    assert report.audio_files_written == 1
+    assert report.total_downloaded == 2
+    assert report.total_errors == 0
+    assert captured_urls == [
+        "https://school.getcourse.ru/teach/control/lesson/view?id=101",
+        "https://school.getcourse.ru/teach/control/lesson/view?id=103",
+    ]
+
+    # Now verify yt-dlp errors are surfaced in MediaReport.errors and log
+    class FailingYtdl:
+        def __init__(self, opts: dict) -> None:
+            self.logger = opts.get("logger")
+
+        def download(self, urls: list[str]) -> int:
+            if self.logger:
+                self.logger.error("HTTP Error 403: Forbidden")
+            return 1
+
+    err_logs: list[str] = []
+    err_downloader = MediaDownloader(ytdl_cls=FailingYtdl, log_cb=err_logs.append)
+    err_report = run_media_download(
+        client=client,
+        course=course,
+        selected_lesson_ids=["103"],
+        output_root=tmp_path / "err_run",
+        downloader=err_downloader,
+        log_cb=err_logs.append,
+    )
+
+    assert err_report.total_errors == 1
+    assert err_report.errors[0][0] == "Урок 3"
+    assert "HTTP Error 403: Forbidden" in err_report.errors[0][1]
+    assert any("HTTP Error 403: Forbidden" in line for line in err_logs)
+
+
