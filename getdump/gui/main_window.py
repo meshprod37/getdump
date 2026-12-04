@@ -15,6 +15,7 @@ from getdump.auth.session import (
     check_auth,
     extract_base_domain,
     load_cookies,
+    open_login_window,
 )
 from getdump.config import COOKIE_FILE_PATH, DEFAULT_DOWNLOAD_DIR
 from getdump.crawler.course_parser import scan_course
@@ -96,12 +97,20 @@ class MainWindow(ctk.CTk):
         )
         self.browse_dir_btn.grid(row=1, column=2, padx=(0, 10), pady=4)
 
-        # 3. Cookies.txt input
-        cookie_label = ctk.CTkLabel(inputs_frame, text="Файл cookies.txt:", anchor="w")
+        # 3. Cookies.txt input (optional)
+        cookie_label = ctk.CTkLabel(
+            inputs_frame,
+            text="Файл cookies.txt (необязательно):",
+            anchor="w",
+        )
         cookie_label.grid(row=2, column=0, sticky="w", padx=10, pady=(4, 8))
 
-        self.cookie_entry = ctk.CTkEntry(inputs_frame)
-        self.cookie_entry.insert(0, str(COOKIE_FILE_PATH))
+        self.cookie_entry = ctk.CTkEntry(
+            inputs_frame,
+            placeholder_text="Оставьте пустым для входа через окно браузера",
+        )
+        if COOKIE_FILE_PATH.is_file():
+            self.cookie_entry.insert(0, str(COOKIE_FILE_PATH))
         self.cookie_entry.grid(row=2, column=1, sticky="ew", padx=(0, 8), pady=(4, 8))
 
         self.browse_cookie_btn = ctk.CTkButton(
@@ -249,7 +258,7 @@ class MainWindow(ctk.CTk):
             self.log_panel.log("Ошибка: укажите ссылку на курс или урок.")
             return
 
-        if not cookie_path or not Path(cookie_path).is_file():
+        if cookie_path and not Path(cookie_path).is_file():
             self.log_panel.log(f"Ошибка: файл cookies.txt не найден по пути: '{cookie_path}'")
             self.auth_status_label.configure(
                 text="статус входа: ● Не авторизован — проверьте cookies.txt",
@@ -261,8 +270,13 @@ class MainWindow(ctk.CTk):
         self.login_btn.configure(state="disabled")
         self.download_text_btn.configure(state="disabled")
         self.download_media_btn.configure(state="disabled")
+        initial_status = (
+            "статус входа: ● проверка..."
+            if cookie_path
+            else "статус входа: ● Открыто окно входа…"
+        )
         self.auth_status_label.configure(
-            text="статус входа: ● проверка...",
+            text=initial_status,
             text_color="#f39c12",
         )
         self.log_panel.log(f"Запуск входа и сканирования для: {url}")
@@ -278,14 +292,6 @@ class MainWindow(ctk.CTk):
     def _run_scan_worker(self, url: str, cookie_path: str) -> None:
         """Worker executing in background thread; communicates strictly via self.queue."""
         try:
-            self.queue.put(("log", f"Чтение cookies из файла: {cookie_path}"))
-            cookies = load_cookies(cookie_path)
-            if not cookies:
-                self.queue.put(("log", "Предупреждение: в файле cookies не найдено записей."))
-                self.queue.put(("auth_result", False, "Не авторизован — проверьте cookies.txt"))
-                return
-
-            self.queue.put(("log", f"Загружено {len(cookies)} cookies. Определение базового домена..."))
             base_domain = extract_base_domain(url)
             if not base_domain:
                 self.queue.put(("log", "Ошибка: не удалось определить базовый домен из ссылки."))
@@ -293,7 +299,25 @@ class MainWindow(ctk.CTk):
                 return
 
             self.queue.put(("log", f"Базовый домен: {base_domain}"))
-            session = build_session(cookies, base_domain)
+
+            if cookie_path:
+                self.queue.put(("log", f"Чтение cookies из файла: {cookie_path}"))
+                cookies = load_cookies(cookie_path)
+                if not cookies:
+                    self.queue.put(("log", "Предупреждение: в файле cookies не найдено записей."))
+                    self.queue.put(("auth_result", False, "Не авторизован — проверьте cookies.txt"))
+                    return
+
+                self.queue.put(("log", f"Загружено {len(cookies)} cookies."))
+                session = build_session(cookies, base_domain)
+            else:
+                self.queue.put(("log", f"Открыто окно входа для: {base_domain}"))
+                login_res = open_login_window(base_domain)
+                if not login_res.ok or login_res.client is None:
+                    self.queue.put(("log", f"Вход через окно не выполнен: {login_res.detail}"))
+                    self.queue.put(("auth_result", False, login_res.detail))
+                    return
+                session = login_res.client
 
             self.queue.put(("log", "Проверка авторизации на сервере..."))
             auth_res = check_auth(session)
@@ -401,7 +425,7 @@ class MainWindow(ctk.CTk):
             return
 
         output_dir = Path(self.dir_entry.get().strip() or DEFAULT_DOWNLOAD_DIR)
-        cookie_path = self.cookie_entry.get().strip() or str(COOKIE_FILE_PATH)
+        cookie_path = self.cookie_entry.get().strip()
 
         self._is_working = True
         self.login_btn.configure(state="disabled")
@@ -441,7 +465,7 @@ class MainWindow(ctk.CTk):
                 course=self._current_course,
                 selected_lesson_ids=selected_ids,
                 output_root=output_dir,
-                cookiefile=cookie_path,
+                cookiefile=cookie_path or None,
                 progress_cb=progress_callback,
                 log_cb=log_callback,
             )
@@ -475,7 +499,10 @@ class MainWindow(ctk.CTk):
                         text="статус входа: ● Вход выполнен",
                         text_color="#2ecc71",
                     )
-                elif "Ошибка сети" in str(detail):
+                elif any(
+                    marker in str(detail)
+                    for marker in ("Ошибка сети", "Окно входа", "WebView2", "pywebview", "дисплея")
+                ):
                     self.auth_status_label.configure(
                         text=f"статус входа: ● {detail}",
                         text_color="#e74c3c",
