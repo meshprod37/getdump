@@ -80,6 +80,8 @@ DEFAULT_USER_AGENT: str = (
 )
 
 # Content extraction selectors
+MIN_TEXT_COVERAGE: float = 0.6
+
 LESSON_CONTENT_SELECTORS: list[str] = [
     ".lesson-content",
     ".lesson-body",
@@ -90,6 +92,33 @@ LESSON_CONTENT_SELECTORS: list[str] = [
     "[class*='lesson-content']",
     "[class*='lesson-body']",
     "[class*='lesson-text']",
+]
+
+VIEW_BADGE_SELECTORS: list[str] = [
+    ".view-badge",
+    ".views-badge",
+    ".view-count",
+    ".views-count",
+    ".lesson-views",
+    ".lesson-view-count",
+    ".watched-badge",
+    ".lesson-status",
+    ".lesson-passed",
+    ".lesson-completed",
+    ".passed-badge",
+    ".completed-badge",
+    ".breadcrumb",
+    ".breadcrumbs",
+    "[aria-label='breadcrumb']",
+    "[class*='view-badge']",
+    "[class*='view-count']",
+    "[class*='views-count']",
+    "[class*='viewed']",
+    "[class*='breadcrumb']",
+    "[class*='lesson-passed']",
+    "[class*='lesson-completed']",
+    "[class*='passed-badge']",
+    "[data-viewed]",
 ]
 
 UNWANTED_SELECTORS: list[str] = [
