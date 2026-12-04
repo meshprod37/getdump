@@ -51,7 +51,7 @@ def test_cli_parser_defaults():
     assert args.no_media is False
     assert args.no_text is False
     assert args.only is None
-    assert args.cookies is not None
+    assert args.cookies is None
     assert args.out is not None
 
 
@@ -241,3 +241,59 @@ def test_cli_partial_errors_exit_code(tmp_path: Path, monkeypatch, capsys):
     assert exit_code == 1
     captured = capsys.readouterr()
     assert "[Ошибка]" in captured.err
+
+
+def test_cli_without_cookies_in_headless_env_returns_2(monkeypatch, capsys):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("getdump.auth.session._is_headless_linux", lambda: True)
+    monkeypatch.setitem(sys.modules, "webview", SimpleNamespace())
+
+    exit_code = run_cli(["--url", "https://school.getcourse.ru/teach/control/training/view/id/1"])
+    assert exit_code == 2
+    captured = capsys.readouterr()
+    assert "укажите --cookies" in captured.err
+
+
+def test_cli_without_cookies_uses_login_window_when_available(tmp_path: Path, monkeypatch, capsys):
+    import getdump.cli as cli_module
+    from getdump.auth.session import AuthResult
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "training" in url_str:
+            return httpx.Response(200, text=HTML_TRAINING_PAGE)
+        if "id=101" in url_str:
+            return httpx.Response(200, text=HTML_LESSON_1)
+        if "id=102" in url_str:
+            return httpx.Response(200, text=HTML_LESSON_2)
+        return httpx.Response(200, text="OK")
+
+    mock_client = httpx.Client(
+        base_url="https://school.getcourse.ru",
+        transport=httpx.MockTransport(mock_handler),
+        follow_redirects=True,
+    )
+    mock_client.cookies.set("PHPSESSID5", "win_token", domain="school.getcourse.ru", path="/")
+
+    monkeypatch.setattr(
+        cli_module,
+        "open_login_window",
+        lambda domain: AuthResult(ok=True, detail="Вход через окно выполнен", client=mock_client),
+    )
+
+    out_dir = tmp_path / "downloads_window"
+    exit_code = run_cli(
+        [
+            "--url",
+            "https://school.getcourse.ru/teach/control/training/view/id/1",
+            "--out",
+            str(out_dir),
+            "--no-media",
+        ]
+    )
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert "Авторизация успешна" in captured.out
+    assert (out_dir / "Курс по разработке" / "01_Раздел 1" / "01_Урок 1" / "урок.md").exists()

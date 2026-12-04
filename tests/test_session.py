@@ -1,15 +1,21 @@
 """Unit tests for authentication and session management."""
 
+import sys
+from http.cookies import SimpleCookie
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 
 from getdump.auth.session import (
+    WEBVIEW2_DOWNLOAD_URL,
     CookieEntry,
     build_session,
     check_auth,
+    detect_login,
     extract_base_domain,
     load_cookies,
+    open_login_window,
 )
 from getdump.config import DEFAULT_USER_AGENT, LOGIN_PATH_MARKER
 
@@ -205,3 +211,127 @@ def test_check_auth_network_error():
     result = check_auth(client)
     assert result.ok is False
     assert "Ошибка сети" in result.detail
+
+
+def test_detect_login_empty_and_wrong_domain():
+    assert detect_login({}, "school.getcourse.ru") is False
+    assert detect_login([], "school.getcourse.ru") is False
+
+    foreign_snapshot = {
+        "PHPSESSID5": {"value": "secret", "domain": "other-site.com", "path": "/"},
+    }
+    assert detect_login(foreign_snapshot, "school.getcourse.ru") is False
+
+    non_auth_snapshot = {
+        "utm_source": {"value": "google", "domain": "school.getcourse.ru", "path": "/"},
+    }
+    assert detect_login(non_auth_snapshot, "school.getcourse.ru") is False
+
+
+def test_detect_login_matching_and_leading_dot_domain():
+    exact_snapshot = {
+        "PHPSESSID5": {"value": "sess_token", "domain": "school.getcourse.ru", "path": "/"},
+    }
+    assert detect_login(exact_snapshot, "https://school.getcourse.ru") is True
+
+    leading_dot_snapshot = {
+        "PHPSESSID5": {"value": "sess_token", "domain": ".school.getcourse.ru", "path": "/"},
+    }
+    assert detect_login(leading_dot_snapshot, "school.getcourse.ru") is True
+
+    parent_dot_snapshot = {
+        "PHPSESSID5": {"value": "sess_token", "domain": ".getcourse.ru", "path": "/"},
+    }
+    assert detect_login(parent_dot_snapshot, "school.getcourse.ru") is True
+
+
+def test_build_session_from_window_cookie_dict_sends_cookie_via_mock_transport():
+    captured_headers: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_headers["cookie"] = request.headers.get("cookie", "")
+        return httpx.Response(200, text="OK")
+
+    cookie_snapshot = {
+        "PHPSESSID5": {
+            "value": "window_sess_987",
+            "domain": ".school.getcourse.ru",
+            "path": "/",
+        }
+    }
+    client = build_session(
+        cookie_snapshot,
+        base_domain="https://school.getcourse.ru",
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert client.headers["User-Agent"] == DEFAULT_USER_AGENT
+    assert client.follow_redirects is True
+    resp = client.get("/teach/control/training/view/id/1")
+    assert resp.status_code == 200
+    assert "PHPSESSID5=window_sess_987" in captured_headers["cookie"]
+
+
+def test_open_login_window_captures_cookies_and_closes_window(monkeypatch):
+    monkeypatch.setattr("getdump.auth.session._is_headless_linux", lambda: False)
+
+    sc = SimpleCookie()
+    sc["PHPSESSID5"] = "win_secret_42"
+    sc["PHPSESSID5"]["domain"] = ".school.getcourse.ru"
+    sc["PHPSESSID5"]["path"] = "/"
+
+    state = {"destroyed": False, "url": None}
+
+    class FakeEvent:
+        def __iadd__(self, fn):
+            return self
+
+    class FakeWindow:
+        events = SimpleNamespace(closed=FakeEvent())
+
+        def get_cookies(self):
+            return [sc]
+
+        def destroy(self):
+            state["destroyed"] = True
+
+    class FakeWebview:
+        @staticmethod
+        def create_window(title, url, width=0, height=0):
+            state["url"] = url
+            return FakeWindow()
+
+        @staticmethod
+        def start(func, window, private_mode=False):
+            func(window)
+
+    monkeypatch.setitem(sys.modules, "webview", FakeWebview)
+
+    res = open_login_window("school.getcourse.ru", poll_interval=0.0)
+    assert res.ok is True
+    assert res.client is not None
+    assert state["url"] == "https://school.getcourse.ru"
+    assert state["destroyed"] is True
+
+    cookie_vals = [c.value for c in res.client.cookies.jar if c.name == "PHPSESSID5"]
+    assert cookie_vals == ["win_secret_42"]
+
+
+def test_open_login_window_handles_missing_webview2_runtime(monkeypatch):
+    monkeypatch.setattr("getdump.auth.session._is_headless_linux", lambda: False)
+
+    class BrokenWebview:
+        @staticmethod
+        def create_window(*args, **kwargs):
+            raise RuntimeError("WebView2 runtime is not installed")
+
+        @staticmethod
+        def start(*args, **kwargs):
+            pass
+
+    monkeypatch.setitem(sys.modules, "webview", BrokenWebview)
+
+    res = open_login_window("school.getcourse.ru", poll_interval=0.0)
+    assert res.ok is False
+    assert WEBVIEW2_DOWNLOAD_URL in res.detail
+    assert "cookies.txt" in res.detail
