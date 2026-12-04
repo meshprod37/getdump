@@ -31,5 +31,6 @@ htmlcov/
 # Logs and temporary files
 *.log
 cookies*.txt
+.getdump/
 temp/
 scratch/

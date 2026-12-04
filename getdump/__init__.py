@@ -1,3 +1,3 @@
 """GetDump package."""
 
-__version__ = "0.9.9beta"
+__version__ = "0.1.1rc1"

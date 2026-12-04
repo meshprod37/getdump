@@ -54,14 +54,24 @@ pip install -e .
 
 ---
 
-## Получение cookies.txt
+## Авторизация
 
-GetDump использует вашу активную авторизованную сессию браузера:
+GetDump поддерживает два способа входа (cookies сессии хранятся только в памяти процесса, не сохраняются на диск и не попадают в логи):
+
+### Способ 1: Встроенное окно входа (по умолчанию)
+
+1. Оставьте поле `Файл cookies.txt (необязательно)` пустым в GUI (или не передавайте `--cookies` в CLI).
+2. Нажмите кнопку входа — откроется встроенное окно браузера (`pywebview`) на домене вашей школы.
+3. Войдите в аккаунт как обычно; после появления сессионной cookie окно закроется автоматически.
+
+> **Требование для Windows**: для встроенного окна требуется **Microsoft Edge WebView2 Runtime** (предустановлен в Windows 11 и большинстве систем Windows 10). Если компонент отсутствует, установите его со страницы [Microsoft Edge WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) или используйте файл `cookies.txt` (Способ 2).
+
+### Способ 2: Файл `cookies.txt` (резервный / для headless-окружения)
 
 1. Установите расширение для браузера **«Get cookies.txt LOCALLY»** ([Chrome Web Store](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc) или [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/get-cookies-txt-locally/)).
 2. Войдите в свой личный кабинет онлайн-школы на GetCourse в браузере.
 3. Откройте расширение на странице школы и нажмите кнопку **Export**.
-4. Сохраните файл `cookies.txt` (путь по умолчанию: `~/.getdump/cookies.txt` или любая удобная папка).
+4. Сохраните файл `cookies.txt` (например, в `~/.getdump/cookies.txt`) и выберите его в GUI или передайте через `--cookies`.
 
 ---
 
@@ -76,37 +86,42 @@ python -m getdump
 ```
 
 1. **Шаг 1: Войти и просканировать (`1. Войти и просканировать`)**:
-   Вставьте ссылку на курс или урок, укажите путь к `cookies.txt` и нажмите кнопку. Приложение проверит вход и заполнит интерактивное дерево чекбоксов уроков.
+   Вставьте ссылку на курс или урок. Оставьте `cookies.txt` пустым для входа через встроенное окно браузера либо укажите путь к файлу `cookies.txt`. Приложение выполнит вход и заполнит дерево уроков.
 2. **Шаг 2: Скачать текст и вложения (`2. Скачать текст и вложения`)**:
    Отметьте нужные уроки и нажмите кнопку для сохранения текстов, опросов, тестов и файлов-вложений.
 3. **Шаг 3: Скачать медиа (`3. Скачать медиа`)**:
-   Загрузка видео и аудиоматериалов. Повторный запуск автоматически пропускает уже загруженные файлы.
+   Загрузка прямых аудиофайлов и встроенных видеопотоков. Повторный запуск автоматически пропускает уже загруженные файлы.
 
 ### Консольный режим (CLI)
 
 GetDump поддерживает управление через аргументы командной строки:
 
 ```bash
-# Полное скачивание курса (текст, вложения, медиа)
+# Полное скачивание курса со входом через встроенное окно браузера (без --cookies)
+python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --out ./MyCourse
+
+# Полное скачивание курса по файлу cookies.txt (обязательно в headless-окружении без дисплея)
 python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --cookies cookies.txt --out ./MyCourse
 
 # Скачивание только текста, опросов, тестов и вложений (без медиа)
-python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --no-media
+python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --cookies cookies.txt --no-media
 
 # Скачивание только видео и аудио (без текста)
-python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --no-text
+python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --cookies cookies.txt --no-text
 
 # Скачивание только указанных ID уроков
-python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --only 101,102,103
+python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --cookies cookies.txt --only 101,102,103
 
 # Просмотр версии
 python -m getdump --version
 ```
 
+Если флаг `--cookies` не передан, CLI пытается открыть окно входа `pywebview`. В headless-окружении без графического дисплея (SSH, CI, Docker) CLI завершается с кодом возврата `2` и выводит сообщение с просьбой указать `--cookies`.
+
 #### Коды возврата:
 - `0` — успешно завершено.
 - `1` — завершено с частичными ошибками уроков (детали в stderr).
-- `2` — критическая ошибка (ошибка авторизации, неверные аргументы, сетевой сбой).
+- `2` — критическая ошибка (ошибка авторизации, не указан `--cookies` в headless-окружении без дисплея, неверные аргументы, сетевой сбой).
 
 ---
 
@@ -136,8 +151,10 @@ python -m getdump --version
 
 ## Устранение неполадок
 
+- **Окно входа не открывается на Windows**:
+  Установите **Microsoft Edge WebView2 Runtime** со страницы [Microsoft](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) или используйте файл `cookies.txt`.
 - **«Не авторизован — проверьте cookies.txt»**:
-  Сессия устарела. Авторизуйтесь на сайте школы в браузере и заново экспортируйте `cookies.txt`.
+  Сессия устарела. Войдите заново через встроенное окно входа или переэкспортируйте `cookies.txt` из активной сессии браузера.
 - **Ошибки скачивания видео/аудио**:
   Проверьте актуальность `cookies.txt` и убедитесь, что библиотека `yt-dlp` обновлена (`pip install -U yt-dlp`).
 - **Слишком быстро / блокировки запросов**:

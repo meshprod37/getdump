@@ -54,14 +54,24 @@ pip install -e .
 
 ---
 
-## Getting `cookies.txt`
+## Authentication
 
-GetDump uses your existing authenticated browser session:
+GetDump supports two authentication methods (session cookies stay in memory only and are never saved or logged):
+
+### Option A: Embedded Browser Window (Default)
+
+1. Leave the `Файл cookies.txt (необязательно)` field empty in the GUI (or omit `--cookies` in the CLI).
+2. Start login — GetDump opens an embedded browser window (`pywebview`) on your school domain.
+3. Log in as usual; once the session cookie is detected, the window closes automatically.
+
+> **Windows requirement**: The embedded login window uses **Microsoft Edge WebView2 Runtime** (preinstalled on Windows 11 and most Windows 10 systems). If it is missing, install it from [Microsoft Edge WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) or use `cookies.txt` (Option B).
+
+### Option B: `cookies.txt` File (Fallback / Headless CLI)
 
 1. Install the browser extension **"Get cookies.txt LOCALLY"** ([Chrome Web Store](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc) or [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/get-cookies-txt-locally/)).
 2. Log in to your school account on GetCourse in your browser.
 3. Open the extension while on the school domain and click **Export**.
-4. Save the exported `cookies.txt` file (default location: `~/.getdump/cookies.txt`).
+4. Save the exported `cookies.txt` file (for example, `~/.getdump/cookies.txt`) and select it in the GUI or pass `--cookies`.
 
 ---
 
@@ -76,37 +86,42 @@ python -m getdump
 ```
 
 1. **Step 1: Login & Scan (`1. Войти и просканировать`)**:
-   Paste the course or lesson URL, check the `cookies.txt` path, and click the button. GetDump authenticates your session and loads the lesson tree with checkboxes.
+   Paste the course or lesson URL. Leave `cookies.txt` blank to log in via the embedded browser window, or specify a `cookies.txt` file. GetDump authenticates your session and loads the lesson tree with checkboxes.
 2. **Step 2: Download Text & Attachments (`2. Скачать текст и вложения`)**:
    Select desired lessons and click the button to save text, polls, quizzes, and file attachments.
 3. **Step 3: Download Media (`3. Скачать медиа`)**:
-   Downloads audio and video files. Re-running skips already completed downloads.
+   Downloads direct audio files and embedded video streams. Re-running skips already completed downloads.
 
 ### CLI Mode
 
 GetDump provides a headless command-line interface:
 
 ```bash
-# Download complete course (text, attachments, media)
+# Download complete course via interactive browser login window (--cookies omitted)
+python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --out ./MyCourse
+
+# Download complete course using cookies.txt (required in headless environments without a display)
 python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --cookies cookies.txt --out ./MyCourse
 
 # Download only text, quizzes, and attachments (skip audio/video)
-python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --no-media
+python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --cookies cookies.txt --no-media
 
 # Download only audio and video (skip text)
-python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --no-text
+python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --cookies cookies.txt --no-text
 
 # Download specific lesson IDs only
-python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --only 101,102,103
+python -m getdump --url "https://school.getcourse.ru/teach/control/training/view/id/12345" --cookies cookies.txt --only 101,102,103
 
 # Show version
 python -m getdump --version
 ```
 
+If `--cookies` is omitted, the CLI attempts to open the `pywebview` login window. In headless environments without a graphical display (e.g., SSH / CI / Docker), it exits with code `2` and instructs you to pass `--cookies`.
+
 #### Exit Codes
 - `0`: Completed successfully.
 - `1`: Completed with partial lesson errors (details in stderr).
-- `2`: Critical error (authentication failed, invalid arguments, network failure).
+- `2`: Critical error (authentication failed, `--cookies` omitted in a headless environment without display, invalid arguments, network failure).
 
 ---
 
@@ -136,8 +151,10 @@ Course_Title/
 
 ## Troubleshooting
 
+- **Login window does not open on Windows**:
+  Install **Microsoft Edge WebView2 Runtime** from [Microsoft](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) or export and select `cookies.txt`.
 - **"Не авторизован — проверьте cookies.txt"**:
-  Your session has expired. Re-export `cookies.txt` from an active browser session while logged into the school website.
+  Your session has expired. Re-login via the browser window or re-export `cookies.txt` from an active browser session.
 - **Media download errors**:
   Ensure cookies are up to date and that `yt-dlp` is on the latest version (`pip install -U yt-dlp`).
 - **Rate limiting / Connection errors**:
