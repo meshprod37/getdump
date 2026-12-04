@@ -69,8 +69,21 @@ MAX_RETRIES: int = 3
 RETRY_BACKOFF_SEC: float = 1.5
 DEFAULT_TIMEOUT: float = 15.0
 
-# Media download concurrency
+# Media download concurrency and audio detection
 MEDIA_PARALLEL_THREADS: int = 2
+MEDIA_AUDIO_EXTENSIONS: list[str] = ["mp3", "m4a", "ogg", "wav"]
+MEDIA_AUDIO_SELECTORS: list[str] = [
+    "audio[src]",
+    "audio source[src]",
+    "[data-src]",
+    "[data-audio]",
+    "[data-url]",
+    "[data-file]",
+    "[data-audio-url]",
+    "[data-mp3]",
+    "a[href]",
+]
+MEDIA_MAX_SIZE_MB: int = 500
 
 # HTTP headers
 DEFAULT_USER_AGENT: str = (
