@@ -10,8 +10,9 @@ from getdump.auth.session import (
     check_auth,
     extract_base_domain,
     load_cookies,
+    open_login_window,
 )
-from getdump.config import COOKIE_FILE_PATH, DEFAULT_DOWNLOAD_DIR
+from getdump.config import DEFAULT_DOWNLOAD_DIR
 from getdump.crawler.course_parser import scan_course
 from getdump.downloader.orchestrator import run_media_download, run_text_download
 
@@ -32,8 +33,11 @@ def create_parser() -> argparse.ArgumentParser:
         "--cookies",
         "-c",
         type=str,
-        default=str(COOKIE_FILE_PATH),
-        help=f"Путь к файлу cookies.txt (по умолчанию: {COOKIE_FILE_PATH})",
+        default=None,
+        help=(
+            "Путь к файлу cookies.txt (необязательно: если не указан, "
+            "открывается окно входа в браузере; в headless-окружении укажите --cookies)"
+        ),
     )
     parser.add_argument(
         "--out",
@@ -92,17 +96,6 @@ def run_cli(args_list: list[str] | None = None) -> int:
         )
         return 2
 
-    cookie_path = Path(args.cookies)
-    if not cookie_path.is_file():
-        sys.stderr.write(f"Ошибка: файл cookies.txt не найден по пути: '{cookie_path}'\n")
-        return 2
-
-    print(f"Чтение cookies: {cookie_path}")
-    cookies = load_cookies(cookie_path)
-    if not cookies:
-        sys.stderr.write("Ошибка: в файле cookies.txt не найдено записей.\n")
-        return 2
-
     base_domain = extract_base_domain(args.url)
     if not base_domain:
         sys.stderr.write(
@@ -111,7 +104,28 @@ def run_cli(args_list: list[str] | None = None) -> int:
         return 2
 
     print(f"Базовый домен: {base_domain}")
-    session = build_session(cookies, base_domain)
+
+    cookie_path: Path | None = None
+    if args.cookies:
+        cookie_path = Path(args.cookies)
+        if not cookie_path.is_file():
+            sys.stderr.write(f"Ошибка: файл cookies.txt не найден по пути: '{cookie_path}'\n")
+            return 2
+
+        print(f"Чтение cookies: {cookie_path}")
+        cookies = load_cookies(cookie_path)
+        if not cookies:
+            sys.stderr.write("Ошибка: в файле cookies.txt не найдено записей.\n")
+            return 2
+
+        session = build_session(cookies, base_domain)
+    else:
+        print("Открытие окна входа в браузере...")
+        login_result = open_login_window(base_domain)
+        if not login_result.ok or login_result.client is None:
+            sys.stderr.write(f"Ошибка авторизации: {login_result.detail}\n")
+            return 2
+        session = login_result.client
 
     print("Проверка авторизации...")
     auth_result = check_auth(session)
