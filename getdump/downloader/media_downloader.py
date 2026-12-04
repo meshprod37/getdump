@@ -1,5 +1,7 @@
 """Media downloader integrating yt-dlp for downloading audio and video content."""
 
+import contextlib
+import io
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -8,7 +10,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-MEDIA_EXTENSIONS: set[str] = {".mp4", ".mp3", ".m4a", ".mkv", ".webm"}
+MEDIA_EXTENSIONS: set[str] = {".mp4", ".mp3", ".m4a", ".ogg", ".wav", ".mkv", ".webm"}
 INCOMPLETE_EXTENSIONS: set[str] = {".part", ".ytdl"}
 
 
@@ -55,22 +57,37 @@ def check_existing_media(media_dir: Path) -> list[Path]:
 
 
 class _YtLogger:
-    """Capture yt-dlp log errors for reporting without polluting stdout."""
+    """Capture yt-dlp log messages and errors and forward them to the common log."""
 
-    def __init__(self) -> None:
+    def __init__(self, log_cb: Callable[[str], None] | None = None) -> None:
         self.errors: list[str] = []
+        self._log_cb = log_cb
+
+    def _emit(self, level: int, text: str, *, to_cb: bool = True) -> None:
+        cleaned = str(text).strip()
+        if not cleaned:
+            return
+        formatted = f"[yt-dlp] {cleaned}"
+        logger.log(level, formatted)
+        if to_cb and self._log_cb:
+            self._log_cb(formatted)
 
     def debug(self, msg: str) -> None:
-        pass
+        cleaned = str(msg).strip()
+        is_verbose_debug = cleaned.startswith("[debug] ")
+        self._emit(logging.DEBUG if is_verbose_debug else logging.INFO, cleaned, to_cb=not is_verbose_debug)
 
     def info(self, msg: str) -> None:
-        pass
+        self._emit(logging.INFO, msg)
 
     def warning(self, msg: str) -> None:
-        pass
+        self._emit(logging.WARNING, f"WARNING: {msg}")
 
     def error(self, msg: str) -> None:
-        self.errors.append(msg)
+        cleaned = str(msg).strip()
+        if cleaned:
+            self.errors.append(cleaned)
+        self._emit(logging.ERROR, f"ERROR: {cleaned}")
 
 
 class MediaDownloader:
@@ -80,18 +97,32 @@ class MediaDownloader:
         self,
         cookiefile: Path | str | None = None,
         ytdl_cls: type | None = None,
+        log_cb: Callable[[str], None] | None = None,
     ) -> None:
-        """Initialize MediaDownloader with optional cookie file and YoutubeDL dependency injection.
+        """Initialize MediaDownloader with optional cookie file, YoutubeDL override, and log callback.
 
         :param cookiefile: Path to Netscape cookies.txt file.
         :param ytdl_cls: Optional YoutubeDL class override for testing.
+        :param log_cb: Optional callback receiving diagnostic log lines.
         """
         self.cookiefile = Path(cookiefile) if cookiefile else None
         self._ytdl_cls = ytdl_cls
+        self._log_cb = log_cb
+        self._ignored_existing: set[Path] = set()
+
+    def set_ignored_existing(self, paths: set[Path] | None = None) -> None:
+        """Temporarily exclude newly downloaded direct audio paths from skip detection."""
+        self._ignored_existing = {p.resolve() for p in paths} if paths else set()
 
     def check_existing_media(self, media_dir: Path) -> list[Path]:
         """Check for completed media files in the given directory."""
         return check_existing_media(media_dir)
+
+    def _check_non_ignored_media(self, media_dir: Path) -> list[Path]:
+        existing = self.check_existing_media(media_dir)
+        if not self._ignored_existing:
+            return existing
+        return [p for p in existing if p.resolve() not in self._ignored_existing]
 
     def download_lesson_media(
         self,
@@ -104,7 +135,7 @@ class MediaDownloader:
         If completely downloaded media already exists, skipping is performed without invoking yt-dlp.
         """
         # 1. Skip already downloaded media
-        existing = self.check_existing_media(media_dir)
+        existing = self._check_non_ignored_media(media_dir)
         if existing:
             logger.info("Media already exists in %s, skipping download: %s", media_dir, existing)
             return MediaResult(ok=True, files=existing, skipped=True, error=None)
@@ -114,7 +145,7 @@ class MediaDownloader:
 
         # 3. Configure yt-dlp options
         outtmpl = str(media_dir / "%(title)s.%(ext)s")
-        yt_logger = _YtLogger()
+        yt_logger = _YtLogger(log_cb=self._log_cb)
 
         ydl_opts: dict[str, Any] = {
             "outtmpl": outtmpl,
@@ -147,24 +178,41 @@ class MediaDownloader:
 
             ytdl_cls = YoutubeDL
 
-        # 5. Run yt-dlp download
+        # 5. Run yt-dlp download with stderr capture
+        stderr_buf = io.StringIO()
         try:
             ydl_instance = ytdl_cls(ydl_opts)
-            if hasattr(ydl_instance, "__enter__") and hasattr(ydl_instance, "__exit__"):
-                with ydl_instance:
+            with contextlib.redirect_stderr(stderr_buf):
+                if hasattr(ydl_instance, "__enter__") and hasattr(ydl_instance, "__exit__"):
+                    with ydl_instance:
+                        retcode = ydl_instance.download([lesson_url])
+                else:
                     retcode = ydl_instance.download([lesson_url])
-            else:
-                retcode = ydl_instance.download([lesson_url])
         except Exception as exc:
             logger.exception("yt-dlp download failed for %s: %s", lesson_url, exc)
+            if self._log_cb:
+                self._log_cb(f"[yt-dlp] ERROR: {exc}")
             return MediaResult(ok=False, files=[], skipped=False, error=str(exc))
+        finally:
+            stderr_text = stderr_buf.getvalue().strip()
+            if stderr_text:
+                for line in stderr_text.splitlines():
+                    cleaned = line.strip()
+                    if not cleaned:
+                        continue
+                    formatted = f"[yt-dlp stderr] {cleaned}"
+                    logger.warning(formatted)
+                    if self._log_cb:
+                        self._log_cb(formatted)
+                    if "error" in cleaned.lower() and cleaned not in yt_logger.errors:
+                        yt_logger.errors.append(cleaned)
 
         # 6. Check downloaded files
-        downloaded = self.check_existing_media(media_dir)
+        downloaded = self._check_non_ignored_media(media_dir)
         if downloaded:
             return MediaResult(ok=True, files=downloaded, skipped=False, error=None)
 
-        if retcode != 0:
+        if retcode != 0 or yt_logger.errors:
             err_msg = (
                 "; ".join(yt_logger.errors)
                 if yt_logger.errors

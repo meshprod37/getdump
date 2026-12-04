@@ -433,6 +433,9 @@ class MainWindow(ctk.CTk):
             def progress_callback(cur: int, tot: int, lesson_title: str, file_title: str) -> None:
                 self.queue.put(("media_progress", cur, tot, lesson_title, file_title))
 
+            def log_callback(msg: str) -> None:
+                self.queue.put(("log", msg))
+
             report = run_media_download(
                 client=client,
                 course=self._current_course,
@@ -440,6 +443,7 @@ class MainWindow(ctk.CTk):
                 output_root=output_dir,
                 cookiefile=cookie_path,
                 progress_cb=progress_callback,
+                log_cb=log_callback,
             )
             self.queue.put(("media_finished", report))
 

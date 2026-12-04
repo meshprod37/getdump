@@ -10,20 +10,25 @@ from typing import Any
 
 import httpx
 
+from getdump.auth.session import extract_base_domain
 from getdump.config import (
     ATTACHMENT_EXTENSIONS,
     DEFAULT_LESSON_FILENAME,
     DEFAULT_POLLS_FILENAME,
     DEFAULT_TESTS_FILENAME,
     MAX_ATTACHMENT_MB,
+    MEDIA_AUDIO_EXTENSIONS,
+    MEDIA_MAX_SIZE_MB,
     REQUEST_DELAY_SEC,
 )
+from getdump.crawler.course_parser import normalize_lesson_url_for_ytdlp
 from getdump.crawler.lesson_fetcher import fetch_lesson_page
 from getdump.crawler.models import Course, Lesson
 from getdump.downloader.file_downloader import write_binary_file, write_text_file
 from getdump.downloader.media_downloader import MediaDownloader
 from getdump.downloader.naming import format_numbered_name, sanitize_name
 from getdump.extractors.attachments import extract_attachments
+from getdump.extractors.media_finder import MediaItem, extract_media_urls
 from getdump.extractors.quiz_extractor import (
     parse_poll,
     parse_quiz,
@@ -54,6 +59,20 @@ MIME_TO_EXT: dict[str, str] = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
     "image/gif": ".gif",
+}
+
+AUDIO_MIME_TO_EXT: dict[str, str] = {
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/aac": ".m4a",
+    "audio/ogg": ".ogg",
+    "application/ogg": ".ogg",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
 }
 
 
@@ -362,6 +381,7 @@ class MediaReport:
     downloaded: list[Path] = field(default_factory=list)
     skipped: list[Path] = field(default_factory=list)
     errors: list[tuple[str, str]] = field(default_factory=list)
+    audio_files_written: int = 0
     manifest_path: Path | None = None
 
     @property
@@ -375,6 +395,136 @@ class MediaReport:
     @property
     def total_errors(self) -> int:
         return len(self.errors)
+
+
+def _resolve_audio_filename(item: MediaItem, audio_url: str, content_type: str) -> str:
+    """Build target filename giving Content-Type extension priority over URL extension."""
+    valid_exts = {f".{ext.lower().lstrip('.')}" for ext in MEDIA_AUDIO_EXTENSIONS}
+    parsed_url = urllib.parse.urlparse(audio_url)
+    url_basename = Path(urllib.parse.unquote(parsed_url.path)).name
+    url_ext = Path(urllib.parse.unquote(parsed_url.path)).suffix.lower()
+
+    file_name = item.title.strip() if item.title else ""
+    if not file_name or file_name == "audio":
+        file_name = url_basename or "audio"
+
+    mime_ext = AUDIO_MIME_TO_EXT.get(content_type)
+    current_suffix = Path(file_name).suffix.lower()
+
+    if mime_ext:
+        if current_suffix in valid_exts:
+            if current_suffix != mime_ext:
+                file_name = f"{Path(file_name).stem}{mime_ext}"
+        elif not file_name.lower().endswith(mime_ext):
+            file_name = f"{file_name}{mime_ext}"
+    elif url_ext in valid_exts and current_suffix not in valid_exts:
+        file_name = f"{file_name}{url_ext}"
+
+    return file_name
+
+
+def _find_existing_audio_match(
+    item: MediaItem,
+    audio_url: str,
+    existing_before: list[Path],
+) -> Path | None:
+    """Return pre-existing completed audio file matching *item* if already downloaded."""
+    if not existing_before:
+        return None
+    audio_exts = {f".{ext.lower().lstrip('.')}" for ext in MEDIA_AUDIO_EXTENSIONS}
+    candidate = _resolve_audio_filename(item, audio_url, "")
+    safe_candidate = sanitize_name(candidate, fallback="audio")
+    safe_lower = safe_candidate.lower()
+    stem_lower = Path(safe_candidate).stem.lower()
+
+    for existing in existing_before:
+        if existing.name.lower() == safe_lower:
+            return existing
+        if existing.suffix.lower() in audio_exts and existing.stem.lower() == stem_lower:
+            return existing
+    return None
+
+
+def _download_direct_audio_items(
+    client: httpx.Client,
+    lesson: Lesson,
+    normalized_url: str,
+    media_items: list[MediaItem],
+    media_dir: Path,
+    existing_before: list[Path],
+    report: MediaReport,
+    emit_log: Callable[[int, str], None],
+    lesson_idx: int,
+    total_lessons: int,
+    progress_cb: Callable[[int, int, str, str], None] | None,
+) -> tuple[list[Path], list[Path]]:
+    """Download direct audio items into *media_dir* via httpx."""
+    downloaded_paths: list[Path] = []
+    skipped_paths: list[Path] = []
+    max_bytes = MEDIA_MAX_SIZE_MB * 1024 * 1024
+
+    for item in media_items:
+        try:
+            audio_url = urllib.parse.urljoin(normalized_url or str(client.base_url or ""), item.url)
+
+            already_present = _find_existing_audio_match(item, audio_url, existing_before)
+            if already_present is not None:
+                skipped_paths.append(already_present)
+                emit_log(
+                    logging.INFO,
+                    f"  Пропущено аудио (уже существует): {already_present.name}",
+                )
+                continue
+
+            resp = client.get(audio_url, follow_redirects=True)
+            if resp.status_code >= 400:
+                err_msg = f"Ошибка скачивания аудио {item.title}: HTTP {resp.status_code}"
+                emit_log(logging.WARNING, f"  [{lesson.title}] {err_msg}")
+                report.errors.append((lesson.title, err_msg))
+                continue
+
+            ct = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+            if ct.startswith("text/html"):
+                emit_log(
+                    logging.WARNING,
+                    f"  Предупреждение ({lesson.title}): пропущено аудио {item.url} — получен text/html вместо файла",
+                )
+                continue
+
+            cl_header = resp.headers.get("content-length")
+            if cl_header and cl_header.isdigit() and int(cl_header) > max_bytes:
+                err_msg = f"Аудио {item.title} превышает лимит {MEDIA_MAX_SIZE_MB} МБ"
+                emit_log(logging.WARNING, f"  [{lesson.title}] {err_msg}")
+                report.errors.append((lesson.title, err_msg))
+                continue
+
+            content = resp.content
+            if len(content) > max_bytes:
+                err_msg = f"Аудио {item.title} превышает лимит {MEDIA_MAX_SIZE_MB} МБ"
+                emit_log(logging.WARNING, f"  [{lesson.title}] {err_msg}")
+                report.errors.append((lesson.title, err_msg))
+                continue
+
+            file_name = _resolve_audio_filename(item, audio_url, ct)
+            written_file = write_binary_file(media_dir / file_name, content)
+            downloaded_paths.append(written_file)
+            report.downloaded.append(written_file)
+            report.audio_files_written += 1
+            emit_log(logging.INFO, f"  Скачано аудио: {written_file.name}")
+
+            if progress_cb:
+                progress_cb(lesson_idx, total_lessons, lesson.title, written_file.name)
+
+            if REQUEST_DELAY_SEC > 0:
+                time.sleep(REQUEST_DELAY_SEC)
+
+        except Exception as exc:
+            err_msg = f"Ошибка скачивания аудио {item.title}: {exc}"
+            logger.exception("Error downloading direct audio %s for %s: %s", item.url, lesson.title, exc)
+            emit_log(logging.ERROR, f"  [{lesson.title}] {err_msg}")
+            report.errors.append((lesson.title, err_msg))
+
+    return downloaded_paths, skipped_paths
 
 
 def _make_media_progress_hook(
@@ -404,18 +554,25 @@ def run_media_download(
     cookiefile: Path | str | None = None,
     progress_cb: Callable[[int, int, str, str], None] | None = None,
     downloader: MediaDownloader | None = None,
+    log_cb: Callable[[str], None] | None = None,
 ) -> MediaReport:
-    """Download audio and video media for selected lessons sequentially.
+    """Download direct audio and embedded video media for selected lessons sequentially.
 
     - Iterates over lessons in course order.
-    - Media files are downloaded into lesson_dir / 'media'.
-    - Skips already downloaded completed files without contacting servers.
-    - Calls progress_cb(current, total, lesson_title, file_title).
-    - Errors on individual lessons are logged in MediaReport and do not interrupt other lessons.
-    - Applies REQUEST_DELAY_SEC between lesson downloads.
+    - Extracts direct audio URLs from lesson HTML and downloads them via httpx into lesson_dir / 'media'.
+    - Normalizes lesson URL for yt-dlp and downloads embedded video into lesson_dir / 'media'.
+    - Skips already downloaded completed files without re-downloading.
+    - Calls progress_cb(current, total, lesson_title, file_title) and optional log_cb(message).
+    - Errors on individual files or lessons are logged in MediaReport and do not interrupt others.
+    - Applies REQUEST_DELAY_SEC between downloads.
     """
     output_path = Path(output_root)
     report = MediaReport()
+
+    def emit_log(level: int, msg: str) -> None:
+        logger.log(level, msg)
+        if log_cb:
+            log_cb(msg)
 
     plan = plan_course_dirs(course, output_path)
     lesson_paths: dict[str, Path] = plan.get("lesson_paths", {})
@@ -439,7 +596,11 @@ def run_media_download(
         return report
 
     if downloader is None:
-        downloader = MediaDownloader(cookiefile=cookiefile)
+        downloader = MediaDownloader(cookiefile=cookiefile, log_cb=log_cb)
+
+    base_domain = extract_base_domain(
+        str(client.base_url) if client.base_url else (course.url or "")
+    )
 
     for idx, lesson in enumerate(target_lessons, start=1):
         lesson_dir = lesson_paths.get(lesson.id)
@@ -461,25 +622,83 @@ def run_media_download(
             if progress_cb:
                 progress_cb(idx, total, lesson.title, "")
 
-            result = downloader.download_lesson_media(
-                lesson_url=lesson.url,
-                media_dir=media_dir,
-                progress_cb=hook,
+            lesson_domain = base_domain or extract_base_domain(lesson.url)
+            normalized_url = normalize_lesson_url_for_ytdlp(lesson.url, lesson_domain)
+
+            lesson_html: str | None = None
+            try:
+                lesson_html = fetch_lesson_page(client, lesson)
+            except Exception as exc:
+                emit_log(
+                    logging.WARNING,
+                    f"[{idx}/{total}] {lesson.title}: не удалось загрузить HTML урока для поиска аудио ({exc})",
+                )
+
+            media_items = extract_media_urls(lesson_html) if lesson_html else []
+            emit_log(
+                logging.INFO,
+                f"[{idx}/{total}] {lesson.title}: прямых аудио найдено: {len(media_items)}",
             )
 
+            existing_before = downloader.check_existing_media(media_dir)
+            audio_downloaded, audio_skipped = _download_direct_audio_items(
+                client=client,
+                lesson=lesson,
+                normalized_url=normalized_url,
+                media_items=media_items,
+                media_dir=media_dir,
+                existing_before=existing_before,
+                report=report,
+                emit_log=emit_log,
+                lesson_idx=idx,
+                total_lessons=total,
+                progress_cb=progress_cb,
+            )
+
+            if audio_skipped:
+                existing_skipped = set(report.skipped)
+                for skipped_path in audio_skipped:
+                    if skipped_path not in existing_skipped:
+                        report.skipped.append(skipped_path)
+                        existing_skipped.add(skipped_path)
+
+            if audio_downloaded and hasattr(downloader, "set_ignored_existing"):
+                downloader.set_ignored_existing(set(audio_downloaded))
+
+            try:
+                result = downloader.download_lesson_media(
+                    lesson_url=normalized_url,
+                    media_dir=media_dir,
+                    progress_cb=hook,
+                )
+            finally:
+                if hasattr(downloader, "set_ignored_existing"):
+                    downloader.set_ignored_existing(None)
+
             if result.ok:
+                known_downloaded = set(report.downloaded)
+                known_skipped = set(report.skipped)
                 if result.skipped:
-                    report.skipped.extend(result.files)
+                    for file_path in result.files:
+                        if file_path not in known_downloaded and file_path not in known_skipped:
+                            report.skipped.append(file_path)
+                            known_skipped.add(file_path)
                 else:
-                    report.downloaded.extend(result.files)
+                    for file_path in result.files:
+                        if file_path not in known_downloaded:
+                            report.downloaded.append(file_path)
+                            known_downloaded.add(file_path)
             else:
-                report.errors.append((lesson.title, result.error or "Ошибка скачивания медиа"))
+                err_msg = result.error or "Ошибка скачивания медиа"
+                emit_log(logging.ERROR, f"Ошибка медиа ({lesson.title}): {err_msg}")
+                report.errors.append((lesson.title, err_msg))
 
             if REQUEST_DELAY_SEC > 0 and idx < total:
                 time.sleep(REQUEST_DELAY_SEC)
 
         except Exception as exc:
             logger.exception("Error during media download of lesson %s: %s", lesson.title, exc)
+            emit_log(logging.ERROR, f"Ошибка медиа ({lesson.title}): {exc}")
             report.errors.append((lesson.title, str(exc)))
 
         finally:
@@ -487,8 +706,9 @@ def run_media_download(
                 progress_cb(idx, total, lesson.title, current_file_title[0])
 
     logger.info(
-        "Media download complete: %d downloaded, %d skipped, %d errors",
+        "Media download complete: %d downloaded (%d direct audio), %d skipped, %d errors",
         report.total_downloaded,
+        report.audio_files_written,
         report.total_skipped,
         report.total_errors,
     )
