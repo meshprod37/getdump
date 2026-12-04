@@ -23,6 +23,7 @@ from getdump.crawler.models import Course
 from getdump.downloader.orchestrator import run_media_download, run_text_download
 from getdump.gui.course_tree import CourseTreePanel, build_tree_data
 from getdump.gui.log_panel import LogPanel
+from getdump.gui.shortcuts import install_editing_shortcuts
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,7 @@ class MainWindow(ctk.CTk):
         self._init_course_tree()
         self._init_download_controls()
         self._init_log_panel()
+        install_editing_shortcuts(self)
 
     def _init_header_inputs(self) -> None:
         """Initialize course link, download directory, and cookies.txt file inputs."""
