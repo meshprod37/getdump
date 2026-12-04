@@ -8,8 +8,11 @@ from types import SimpleNamespace
 import httpx
 
 from getdump.auth.session import (
+    _LOGIN_WINDOW_LOCK,
     WEBVIEW2_DOWNLOAD_URL,
     CookieEntry,
+    _login_process_entry,
+    _run_webview_login,
     build_session,
     check_auth,
     detect_login,
@@ -307,14 +310,121 @@ def test_open_login_window_captures_cookies_and_closes_window(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "webview", FakeWebview)
 
+    raw_res = _run_webview_login("https://school.getcourse.ru", poll_interval=0.0)
+    assert raw_res["ok"] is True
+    assert state["url"] == "https://school.getcourse.ru"
+    assert state["destroyed"] is True
+    assert raw_res["cookies"] == [
+        {
+            "name": "PHPSESSID5",
+            "value": "win_secret_42",
+            "domain": ".school.getcourse.ru",
+            "path": "/",
+        }
+    ]
+
+
+def test_open_login_window_uses_spawn_child_process_and_pipe(monkeypatch):
+    monkeypatch.setattr("getdump.auth.session._is_headless_linux", lambda: False)
+
+    fake_cookies = [
+        {
+            "name": "PHPSESSID5",
+            "value": "pipe_secret_77",
+            "domain": ".school.getcourse.ru",
+            "path": "/",
+        }
+    ]
+    monkeypatch.setattr(
+        "getdump.auth.session._run_webview_login",
+        lambda url, poll_interval=1.0, timeout_sec=None: {
+            "ok": True,
+            "detail": "Вход через окно выполнен",
+            "cookies": fake_cookies,
+        },
+    )
+
+    pipe_state: dict[str, object] = {"payload": None, "child_closed": False, "joined": False}
+
+    class FakeConn:
+        def __init__(self, is_child: bool) -> None:
+            self.is_child = is_child
+
+        def send(self, obj) -> None:
+            pipe_state["payload"] = obj
+
+        def recv(self):
+            return pipe_state["payload"]
+
+        def poll(self, timeout=None) -> bool:
+            return pipe_state["payload"] is not None
+
+        def close(self) -> None:
+            if self.is_child:
+                pipe_state["child_closed"] = True
+
+    class FakeProcess:
+        def __init__(self, target, args) -> None:
+            self._target = target
+            self._args = args
+
+        def start(self) -> None:
+            assert self._target is _login_process_entry
+            self._target(*self._args)
+
+        def join(self, timeout=None) -> None:
+            pipe_state["joined"] = True
+
+        def is_alive(self) -> bool:
+            return False
+
+        def terminate(self) -> None:
+            pass
+
+    class FakeSpawnContext:
+        def Pipe(self, duplex: bool = False):
+            return FakeConn(is_child=False), FakeConn(is_child=True)
+
+        def Process(self, target, args):
+            return FakeProcess(target, args)
+
+    monkeypatch.setattr("getdump.auth.session.multiprocessing.get_context", lambda method: FakeSpawnContext())
+
     res = open_login_window("school.getcourse.ru", poll_interval=0.0)
     assert res.ok is True
     assert res.client is not None
-    assert state["url"] == "https://school.getcourse.ru"
-    assert state["destroyed"] is True
-
+    assert pipe_state["child_closed"] is True
+    assert pipe_state["joined"] is True
     cookie_vals = [c.value for c in res.client.cookies.jar if c.name == "PHPSESSID5"]
-    assert cookie_vals == ["win_secret_42"]
+    assert cookie_vals == ["pipe_secret_77"]
+
+
+def test_open_login_window_prevents_reentrant_second_window(monkeypatch):
+    monkeypatch.setattr("getdump.auth.session._is_headless_linux", lambda: False)
+
+    assert _LOGIN_WINDOW_LOCK.acquire(blocking=False)
+    try:
+        res = open_login_window("school.getcourse.ru")
+        assert res.ok is False
+        assert "уже открыто" in res.detail
+    finally:
+        _LOGIN_WINDOW_LOCK.release()
+
+
+def test_main_entrypoint_calls_freeze_support(monkeypatch):
+    import getdump.__main__ as entrypoint
+
+    called = {"freeze": False}
+    monkeypatch.setattr(
+        entrypoint.multiprocessing,
+        "freeze_support",
+        lambda: called.__setitem__("freeze", True),
+    )
+    monkeypatch.setattr(entrypoint.sys, "argv", ["getdump", "--version"])
+    monkeypatch.setattr("getdump.cli.run_cli", lambda argv: 0)
+
+    assert entrypoint.main() == 0
+    assert called["freeze"] is True
 
 
 def test_open_login_window_handles_missing_webview2_runtime(monkeypatch):
@@ -331,7 +441,7 @@ def test_open_login_window_handles_missing_webview2_runtime(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "webview", BrokenWebview)
 
-    res = open_login_window("school.getcourse.ru", poll_interval=0.0)
-    assert res.ok is False
-    assert WEBVIEW2_DOWNLOAD_URL in res.detail
-    assert "cookies.txt" in res.detail
+    raw_res = _run_webview_login("https://school.getcourse.ru", poll_interval=0.0)
+    assert raw_res["ok"] is False
+    assert WEBVIEW2_DOWNLOAD_URL in raw_res["detail"]
+    assert "cookies.txt" in raw_res["detail"]

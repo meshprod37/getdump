@@ -1,6 +1,7 @@
 """Session management, cookies parsing, browser login window, and authentication checking."""
 
 import logging
+import multiprocessing
 import os
 import sys
 import threading
@@ -23,6 +24,7 @@ from getdump.config import (
 logger = logging.getLogger(__name__)
 
 WEBVIEW2_DOWNLOAD_URL: str = "https://developer.microsoft.com/en-us/microsoft-edge/webview2/"
+_LOGIN_WINDOW_LOCK = threading.Lock()
 
 
 @dataclass
@@ -318,39 +320,27 @@ def _is_headless_linux() -> bool:
     )
 
 
-def open_login_window(
-    domain: str,
+def _run_webview_login(
+    target_url: str,
     poll_interval: float = 1.0,
     timeout_sec: float | None = None,
-) -> AuthResult:
-    """Open an embedded pywebview browser window on https://{domain} to capture session cookies.
+) -> dict[str, Any]:
+    """Run pywebview login window on the current (child process main) thread.
 
-    Polls window cookies periodically using :func:`detect_login`. Once an auth cookie
-    from :data:`AUTH_COOKIE_NAMES` appears for the target domain, closes the window and
-    returns an :class:`AuthResult` with an initialized :class:`httpx.Client`.
-    Cookies stay strictly in memory and are never written to disk or logged.
+    Returns a plain serializable dict with keys ``ok``, ``detail``, and ``cookies``.
     """
-    target_url = extract_base_domain(domain)
-    if not target_url:
-        return AuthResult(ok=False, detail="Не указан корректный домен для окна входа")
-
-    if _is_headless_linux():
-        return AuthResult(
-            ok=False,
-            detail="Невозможно открыть окно входа в headless-окружении (нет дисплея): укажите --cookies.",
-        )
-
     try:
         import webview  # Imported strictly inside auth layer (§4)
     except ImportError:
-        return AuthResult(
-            ok=False,
-            detail=(
+        return {
+            "ok": False,
+            "detail": (
                 "Компонент pywebview не установлен. Установите pywebview>=5 "
                 f"(и Microsoft Edge WebView2 Runtime на Windows: {WEBVIEW2_DOWNLOAD_URL}) "
                 "или укажите файл cookies.txt / --cookies."
             ),
-        )
+            "cookies": [],
+        }
 
     host = urlsplit(target_url).hostname or target_url
     closed_event = threading.Event()
@@ -404,6 +394,145 @@ def open_login_window(
             webview.start(_poll_loop, window)
     except Exception as exc:
         logger.warning("Failed to open pywebview login window: %s", exc)
+        return {
+            "ok": False,
+            "detail": (
+                f"Не удалось открыть окно входа ({exc}). На Windows установите "
+                f"Microsoft Edge WebView2 Runtime ({WEBVIEW2_DOWNLOAD_URL}) "
+                "или используйте файл cookies.txt / --cookies."
+            ),
+            "cookies": [],
+        }
+
+    if not captured_cookies:
+        return {
+            "ok": False,
+            "detail": "Окно входа закрыто до завершения авторизации",
+            "cookies": [],
+        }
+
+    return {
+        "ok": True,
+        "detail": "Вход через окно выполнен",
+        "cookies": captured_cookies,
+    }
+
+
+def _login_process_entry(
+    target_url: str,
+    conn: Any,
+    poll_interval: float,
+    timeout_sec: float | None,
+) -> None:
+    """Top-level spawn worker running the pywebview login loop in its own main thread."""
+    try:
+        result = _run_webview_login(
+            target_url,
+            poll_interval=poll_interval,
+            timeout_sec=timeout_sec,
+        )
+        conn.send(result)
+    except Exception as exc:
+        try:
+            conn.send(
+                {
+                    "ok": False,
+                    "detail": (
+                        f"Не удалось открыть окно входа ({exc}). На Windows установите "
+                        f"Microsoft Edge WebView2 Runtime ({WEBVIEW2_DOWNLOAD_URL}) "
+                        "или используйте файл cookies.txt / --cookies."
+                    ),
+                    "cookies": [],
+                }
+            )
+        except Exception:
+            pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def open_login_window(
+    domain: str,
+    poll_interval: float = 1.0,
+    timeout_sec: float | None = None,
+) -> AuthResult:
+    """Open an embedded pywebview browser window on https://{domain} in a child process.
+
+    Spawns a short-lived ``spawn`` child process so pywebview runs on that process's
+    main thread (required on macOS Cocoa and avoids colliding with Tkinter's event loop).
+    Captures cookies in memory over a Pipe without touching disk or logs, and builds an
+    :class:`httpx.Client` via :func:`build_session`.
+    """
+    target_url = extract_base_domain(domain)
+    if not target_url:
+        return AuthResult(ok=False, detail="Не указан корректный домен для окна входа")
+
+    if _is_headless_linux():
+        return AuthResult(
+            ok=False,
+            detail="Невозможно открыть окно входа в headless-окружении (нет дисплея): укажите --cookies.",
+        )
+
+    if not _LOGIN_WINDOW_LOCK.acquire(blocking=False):
+        return AuthResult(ok=False, detail="Окно входа уже открыто")
+
+    try:
+        ctx = multiprocessing.get_context("spawn")
+        parent_conn, child_conn = ctx.Pipe(duplex=False)
+        proc = ctx.Process(
+            target=_login_process_entry,
+            args=(target_url, child_conn, poll_interval, timeout_sec),
+        )
+        proc.start()
+        # Close child end in parent so recv() gets EOFError if child exits unexpectedly
+        child_conn.close()
+
+        payload: dict[str, Any] | None = None
+        try:
+            if timeout_sec is not None:
+                if parent_conn.poll(timeout_sec + 5.0):
+                    payload = parent_conn.recv()
+            else:
+                payload = parent_conn.recv()
+        except (EOFError, OSError):
+            payload = None
+        finally:
+            try:
+                parent_conn.close()
+            except Exception:
+                pass
+            proc.join(timeout=5.0)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=2.0)
+
+        if not payload:
+            return AuthResult(
+                ok=False,
+                detail=(
+                    "Не удалось открыть окно входа в дочернем процессе. На Windows установите "
+                    f"Microsoft Edge WebView2 Runtime ({WEBVIEW2_DOWNLOAD_URL}) "
+                    "или используйте файл cookies.txt / --cookies."
+                ),
+            )
+
+        if not payload.get("ok") or not payload.get("cookies"):
+            return AuthResult(
+                ok=False,
+                detail=str(payload.get("detail") or "Окно входа закрыто до завершения авторизации"),
+            )
+
+        session = build_session(payload["cookies"], base_domain=target_url)
+        return AuthResult(
+            ok=True,
+            detail=str(payload.get("detail") or "Вход через окно выполнен"),
+            client=session,
+        )
+    except Exception as exc:
+        logger.warning("Failed to launch login window child process: %s", exc)
         return AuthResult(
             ok=False,
             detail=(
@@ -412,12 +541,8 @@ def open_login_window(
                 "или используйте файл cookies.txt / --cookies."
             ),
         )
-
-    if not captured_cookies:
-        return AuthResult(ok=False, detail="Окно входа закрыто до завершения авторизации")
-
-    session = build_session(captured_cookies, base_domain=target_url)
-    return AuthResult(ok=True, detail="Вход через окно выполнен", client=session)
+    finally:
+        _LOGIN_WINDOW_LOCK.release()
 
 
 def check_auth(client: httpx.Client, base_domain: str | None = None) -> AuthResult:

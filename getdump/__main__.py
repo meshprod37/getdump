@@ -1,10 +1,13 @@
 """Entry point for running GetDump: python -m getdump."""
 
+import multiprocessing
 import sys
 
 
 def main() -> int:
     """Run GetDump either in GUI mode (when invoked without arguments) or CLI mode."""
+    multiprocessing.freeze_support()
+
     if len(sys.argv) > 1:
         from getdump.cli import run_cli
 
