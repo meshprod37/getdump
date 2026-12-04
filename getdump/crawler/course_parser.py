@@ -3,7 +3,7 @@
 import logging
 import re
 import time
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup, Tag
@@ -38,6 +38,50 @@ def extract_lesson_id(url: str) -> str | None:
 def is_lesson_url(url: str) -> bool:
     """Check if the provided URL points to a single lesson."""
     return extract_lesson_id(url) is not None
+
+
+_PATH_LESSON_RE = re.compile(r"^(?:/pl)?/teach/control/lesson/view/id/(?P<id>\d+)/?$")
+_QUERY_LESSON_PATH_RE = re.compile(r"^(?:/pl)?/teach/control/lesson/view/?$")
+
+
+def normalize_lesson_url_for_ytdlp(lesson_url: str, base_domain: str) -> str:
+    """Normalize a lesson URL to query form with https scheme and domain for yt-dlp.
+
+    Converts path-form ``/teach/control/lesson/view/id/{id}`` (including ``/pl``
+    prefix) into ``https://{domain}/teach/control/lesson/view?id={id}``.
+    Preserves query-form URLs with normalized ``https://{domain}``.
+    """
+    raw_url = lesson_url.strip()
+    if not raw_url:
+        return ""
+
+    clean_base = base_domain.strip().rstrip("/")
+    if "://" in clean_base:
+        fallback_domain = urlparse(clean_base).netloc.lower()
+    else:
+        fallback_domain = clean_base.lstrip("/").split("/")[0].lower()
+
+    parse_target = f"https:{raw_url}" if raw_url.startswith("//") else raw_url
+    parsed = urlparse(parse_target)
+    domain = parsed.netloc.lower() or fallback_domain
+    scheme = "https"
+
+    path_match = _PATH_LESSON_RE.match(parsed.path)
+    if path_match:
+        lesson_id = path_match.group("id")
+        prefix = f"{scheme}://{domain}" if domain else ""
+        return f"{prefix}/teach/control/lesson/view?id={lesson_id}"
+
+    if _QUERY_LESSON_PATH_RE.match(parsed.path) and "id" in parse_qs(parsed.query):
+        prefix = f"{scheme}://{domain}" if domain else ""
+        query = f"?{parsed.query}" if parsed.query else ""
+        return f"{prefix}{parsed.path}{query}"
+
+    if domain:
+        path = parsed.path if not parsed.path or parsed.path.startswith("/") else f"/{parsed.path}"
+        query = f"?{parsed.query}" if parsed.query else ""
+        return f"{scheme}://{domain}{path}{query}"
+    return raw_url
 
 
 def _http_get_with_retries(client: httpx.Client, url: str) -> httpx.Response | None:
