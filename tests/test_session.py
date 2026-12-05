@@ -1,6 +1,10 @@
 """Unit tests for authentication and session management."""
 
+import logging
+import queue
 import sys
+import threading
+import time
 from http.cookies import SimpleCookie
 from pathlib import Path
 from types import SimpleNamespace
@@ -275,28 +279,162 @@ def test_build_session_from_window_cookie_dict_sends_cookie_via_mock_transport()
     assert "PHPSESSID5=window_sess_987" in captured_headers["cookie"]
 
 
-def test_open_login_window_captures_cookies_and_closes_window(monkeypatch):
+def _make_cookie(name: str, value: str, domain: str, path: str = "/") -> SimpleCookie:
+    sc = SimpleCookie()
+    sc[name] = value
+    sc[name]["domain"] = domain
+    sc[name]["path"] = path
+    return sc
+
+
+class _FakePipeEnd:
+    """Thread-safe in-memory duplex pipe endpoint matching multiprocessing.Connection."""
+
+    def __init__(
+        self,
+        in_q: queue.Queue,
+        out_q: queue.Queue,
+        cond: threading.Condition,
+        state: dict[str, int | bool],
+        side: str,
+    ) -> None:
+        self._in_q = in_q
+        self._out_q = out_q
+        self._cond = cond
+        self._state = state
+        self._side = side
+        self._peer = "child_closed" if side == "parent" else "parent_closed"
+        self._self = "parent_closed" if side == "parent" else "child_closed"
+        self._local_closed = False
+
+    def dup_for_child(self) -> "_FakePipeEnd":
+        with self._cond:
+            self._state["child_refs"] = int(self._state["child_refs"]) + 1
+        return _FakePipeEnd(self._in_q, self._out_q, self._cond, self._state, self._side)
+
+    def send(self, obj) -> None:
+        with self._cond:
+            if self._local_closed or self._state[self._self] or self._state[self._peer]:
+                raise BrokenPipeError("Pipe closed")
+            self._out_q.put(obj)
+            self._cond.notify_all()
+
+    def poll(self, timeout: float | None = 0.0) -> bool:
+        with self._cond:
+            if not self._in_q.empty() or self._state[self._peer]:
+                return True
+            if timeout is not None and timeout <= 0:
+                return False
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while self._in_q.empty() and not self._state[self._peer]:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining)
+            return not self._in_q.empty() or bool(self._state[self._peer])
+
+    def recv(self):
+        with self._cond:
+            while self._in_q.empty():
+                if self._state[self._peer]:
+                    raise EOFError("Peer closed pipe")
+                self._cond.wait()
+            return self._in_q.get_nowait()
+
+    def close(self) -> None:
+        with self._cond:
+            if self._local_closed:
+                return
+            self._local_closed = True
+            if self._side == "child":
+                remaining = int(self._state["child_refs"]) - 1
+                self._state["child_refs"] = remaining
+                if remaining <= 0:
+                    self._state["child_closed"] = True
+            else:
+                self._state["parent_closed"] = True
+            self._cond.notify_all()
+
+
+def _make_fake_pipe_pair():
+    p2c: queue.Queue = queue.Queue()
+    c2p: queue.Queue = queue.Queue()
+    cond = threading.Condition()
+    state: dict[str, int | bool] = {
+        "parent_closed": False,
+        "child_closed": False,
+        "child_refs": 1,
+    }
+    return (
+        _FakePipeEnd(c2p, p2c, cond, state, "parent"),
+        _FakePipeEnd(p2c, c2p, cond, state, "child"),
+        state,
+    )
+
+
+class _FakeThreadedProcess:
+    def __init__(self, target, args, pipe_state: dict[str, int | bool], exitcode_on_finish: int = 0) -> None:
+        self._target = target
+        child_conn = args[1].dup_for_child()
+        self._args = (args[0], child_conn, *args[2:])
+        self._pipe_state = pipe_state
+        self._exitcode_on_finish = exitcode_on_finish
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self.pid = 4242
+        self.exitcode: int | None = None
+        self.joined = False
+        self.terminated = False
+
+    def _run(self) -> None:
+        try:
+            self._target(*self._args)
+        finally:
+            self.exitcode = self._exitcode_on_finish
+
+    def start(self) -> None:
+        assert self._target is _login_process_entry
+        self._thread.start()
+
+    def join(self, timeout=None) -> None:
+        self.joined = True
+        self._thread.join(timeout=timeout)
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+
+def test_open_login_window_captures_cookies_and_closes_on_server_verify(monkeypatch):
     monkeypatch.setattr("getdump.auth.session._is_headless_linux", lambda: False)
 
-    sc = SimpleCookie()
-    sc["PHPSESSID5"] = "win_secret_42"
-    sc["PHPSESSID5"]["domain"] = ".school.getcourse.ru"
-    sc["PHPSESSID5"]["path"] = "/"
-
     state = {"destroyed": False, "url": None}
+    parent_conn, child_conn, _ = _make_fake_pipe_pair()
 
     class FakeEvent:
+        def __init__(self):
+            self._handlers = []
+
         def __iadd__(self, fn):
+            self._handlers.append(fn)
             return self
 
+        def fire(self):
+            for fn in self._handlers:
+                fn()
+
+    closed_evt = FakeEvent()
+
     class FakeWindow:
-        events = SimpleNamespace(closed=FakeEvent())
+        events = SimpleNamespace(closed=closed_evt)
 
         def get_cookies(self):
-            return [sc]
+            return [_make_cookie("PHPSESSID5", "win_secret_42", ".school.getcourse.ru")]
 
         def destroy(self):
             state["destroyed"] = True
+            closed_evt.fire()
 
     class FakeWebview:
         @staticmethod
@@ -310,70 +448,274 @@ def test_open_login_window_captures_cookies_and_closes_window(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "webview", FakeWebview)
 
-    raw_res = _run_webview_login("https://school.getcourse.ru", poll_interval=0.0)
+    def parent_verifier() -> None:
+        msg = parent_conn.recv()
+        assert msg["type"] == "cookies"
+        assert msg["cookies"] == [
+            {
+                "name": "PHPSESSID5",
+                "value": "win_secret_42",
+                "domain": ".school.getcourse.ru",
+                "path": "/",
+            }
+        ]
+        parent_conn.send({"cmd": "close"})
+
+    t = threading.Thread(target=parent_verifier, daemon=True)
+    t.start()
+
+    raw_res = _run_webview_login("https://school.getcourse.ru", poll_interval=0.0, conn=child_conn)
+    t.join(timeout=2.0)
     assert raw_res["ok"] is True
     assert state["url"] == "https://school.getcourse.ru"
     assert state["destroyed"] is True
-    assert raw_res["cookies"] == [
-        {
-            "name": "PHPSESSID5",
-            "value": "win_secret_42",
-            "domain": ".school.getcourse.ru",
-            "path": "/",
-        }
-    ]
 
 
 def test_open_login_window_uses_spawn_child_process_and_pipe(monkeypatch):
     monkeypatch.setattr("getdump.auth.session._is_headless_linux", lambda: False)
 
-    fake_cookies = [
-        {
-            "name": "PHPSESSID5",
-            "value": "pipe_secret_77",
-            "domain": ".school.getcourse.ru",
-            "path": "/",
-        }
-    ]
+    parent_conn, child_conn, pipe_state = _make_fake_pipe_pair()
+    proc_holder: dict[str, _FakeThreadedProcess] = {}
+
+    class FakeSpawnContext:
+        def Pipe(self, duplex: bool = True):
+            assert duplex is True
+            return parent_conn, child_conn
+
+        def Process(self, target, args):
+            proc = _FakeThreadedProcess(target, args, pipe_state)
+            proc_holder["proc"] = proc
+            return proc
+
+    def fake_run_webview(url, poll_interval=1.0, timeout_sec=None, conn=None):
+        conn.send(
+            {
+                "type": "cookies",
+                "cookies": [
+                    {
+                        "name": "PHPSESSID5",
+                        "value": "pipe_secret_77",
+                        "domain": ".school.getcourse.ru",
+                        "path": "/",
+                    }
+                ],
+            }
+        )
+        cmd = conn.recv()
+        assert cmd == {"cmd": "close"}
+        return {"ok": True, "reason": "verified", "detail": "Вход через окно выполнен", "cookies": []}
+
+    real_build_session = build_session
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, text="Dashboard"))
+
+    monkeypatch.setattr("getdump.auth.session._run_webview_login", fake_run_webview)
+    monkeypatch.setattr("getdump.auth.session.multiprocessing.get_context", lambda method: FakeSpawnContext())
     monkeypatch.setattr(
-        "getdump.auth.session._run_webview_login",
-        lambda url, poll_interval=1.0, timeout_sec=None: {
-            "ok": True,
-            "detail": "Вход через окно выполнен",
-            "cookies": fake_cookies,
-        },
+        "getdump.auth.session.build_session",
+        lambda cookies, base_domain="": real_build_session(cookies, base_domain=base_domain, transport=transport),
     )
 
-    pipe_state: dict[str, object] = {"payload": None, "child_closed": False, "joined": False}
+    res = open_login_window("school.getcourse.ru", poll_interval=0.0)
+    assert res.ok is True
+    assert res.client is not None
+    assert pipe_state["child_closed"] is True
+    assert proc_holder["proc"].joined is True
+    cookie_vals = [c.value for c in res.client.cookies.jar if c.name == "PHPSESSID5"]
+    assert cookie_vals == ["pipe_secret_77"]
 
-    class FakeConn:
-        def __init__(self, is_child: bool) -> None:
-            self.is_child = is_child
 
-        def send(self, obj) -> None:
-            pipe_state["payload"] = obj
+def test_guest_cookies_server_rejects_window_stays_open(monkeypatch):
+    """Guest cookies alone must NOT close the window when server check returns not-authorized."""
+    monkeypatch.setattr("getdump.auth.session._is_headless_linux", lambda: False)
 
-        def recv(self):
-            return pipe_state["payload"]
+    state = {
+        "destroyed": False,
+        "polls": 0,
+        "server_checks": 0,
+        "checked_twice": threading.Event(),
+    }
+    parent_conn, child_conn, pipe_state = _make_fake_pipe_pair()
 
-        def poll(self, timeout=None) -> bool:
-            return pipe_state["payload"] is not None
+    class FakeEvent:
+        def __init__(self):
+            self._handlers = []
 
-        def close(self) -> None:
-            if self.is_child:
-                pipe_state["child_closed"] = True
+        def __iadd__(self, fn):
+            self._handlers.append(fn)
+            return self
 
-    class FakeProcess:
-        def __init__(self, target, args) -> None:
-            self._target = target
-            self._args = args
+        def fire(self):
+            for fn in self._handlers:
+                fn()
+
+    closed_evt = FakeEvent()
+
+    class FakeWindow:
+        events = SimpleNamespace(closed=closed_evt)
+
+        def get_cookies(self):
+            state["polls"] += 1
+            return [_make_cookie("PHPSESSID5", "guest_session_only", ".school.energybreathing.ru")]
+
+        def destroy(self):
+            state["destroyed"] = True
+            closed_evt.fire()
+
+    class FakeWebview:
+        @staticmethod
+        def create_window(title, url, width=0, height=0):
+            return FakeWindow()
+
+        @staticmethod
+        def start(func, window, private_mode=False):
+            func_thread = threading.Thread(target=func, args=(window,), daemon=True)
+            func_thread.start()
+            # Keep window open while parent verifies guest cookies at least twice, then user closes it
+            assert state["checked_twice"].wait(timeout=3.0)
+            closed_evt.fire()
+            func_thread.join(timeout=2.0)
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        state["server_checks"] += 1
+        if state["server_checks"] >= 2:
+            state["checked_twice"].set()
+        return httpx.Response(302, headers={"Location": f"https://school.energybreathing.ru{LOGIN_PATH_MARKER}"})
+
+    real_build_session = build_session
+    transport = httpx.MockTransport(mock_handler)
+
+    class FakeSpawnContext:
+        def Pipe(self, duplex: bool = True):
+            return parent_conn, child_conn
+
+        def Process(self, target, args):
+            return _FakeThreadedProcess(target, args, pipe_state)
+
+    monkeypatch.setitem(sys.modules, "webview", FakeWebview)
+    monkeypatch.setattr("getdump.auth.session.multiprocessing.get_context", lambda method: FakeSpawnContext())
+    monkeypatch.setattr(
+        "getdump.auth.session.build_session",
+        lambda cookies, base_domain="": real_build_session(cookies, base_domain=base_domain, transport=transport),
+    )
+
+    res = open_login_window("https://school.energybreathing.ru/teach/control/stream/view/id/936054184", poll_interval=0.0)
+    assert res.ok is False
+    assert res.client is None
+    assert state["server_checks"] >= 1
+    assert state["destroyed"] is False  # Window was NOT closed by code on guest cookies
+    assert "Вход не завершён" in res.detail
+    assert "cookies.txt" not in res.detail
+
+
+def test_server_verification_passes_closes_window_and_keeps_parent_domain_cookies(monkeypatch):
+    """Window closes via Pipe ONLY after server check succeeds; parent-domain cookies are preserved."""
+    monkeypatch.setattr("getdump.auth.session._is_headless_linux", lambda: False)
+
+    state = {"destroyed": False, "polls": 0, "done_event": threading.Event()}
+    parent_conn, child_conn, pipe_state = _make_fake_pipe_pair()
+
+    class FakeEvent:
+        def __init__(self):
+            self._handlers = []
+
+        def __iadd__(self, fn):
+            self._handlers.append(fn)
+            return self
+
+        def fire(self):
+            for fn in self._handlers:
+                fn()
+
+    closed_evt = FakeEvent()
+
+    class FakeWindow:
+        events = SimpleNamespace(closed=closed_evt)
+
+        def get_cookies(self):
+            state["polls"] += 1
+            if state["polls"] == 1:
+                return [_make_cookie("PHPSESSID5", "guest_1", "school.energybreathing.ru")]
+            return [
+                _make_cookie("PHPSESSID5", "authed_99", ".school.energybreathing.ru"),
+                _make_cookie("gc_parent", "parent_ok", ".energybreathing.ru"),
+                _make_cookie("foreign_ad", "ignore_me", ".other-tracker.com"),
+            ]
+
+        def destroy(self):
+            state["destroyed"] = True
+            closed_evt.fire()
+            state["done_event"].set()
+
+    class FakeWebview:
+        @staticmethod
+        def create_window(title, url, width=0, height=0):
+            return FakeWindow()
+
+        @staticmethod
+        def start(func, window, private_mode=False):
+            func(window)
+            state["done_event"].wait(timeout=2.0)
+
+    captured_requests: list[str] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        cookie_hdr = request.headers.get("cookie", "")
+        captured_requests.append(cookie_hdr)
+        if "PHPSESSID5=authed_99" in cookie_hdr and "gc_parent=parent_ok" in cookie_hdr:
+            return httpx.Response(200, text="Welcome, student!")
+        return httpx.Response(302, headers={"Location": f"https://school.energybreathing.ru{LOGIN_PATH_MARKER}"})
+
+    real_build_session = build_session
+    transport = httpx.MockTransport(mock_handler)
+
+    class FakeSpawnContext:
+        def Pipe(self, duplex: bool = True):
+            return parent_conn, child_conn
+
+        def Process(self, target, args):
+            return _FakeThreadedProcess(target, args, pipe_state)
+
+    monkeypatch.setitem(sys.modules, "webview", FakeWebview)
+    monkeypatch.setattr("getdump.auth.session.multiprocessing.get_context", lambda method: FakeSpawnContext())
+    monkeypatch.setattr(
+        "getdump.auth.session.build_session",
+        lambda cookies, base_domain="": real_build_session(cookies, base_domain=base_domain, transport=transport),
+    )
+
+    res = open_login_window("https://school.energybreathing.ru", poll_interval=0.0)
+    assert res.ok is True
+    assert res.client is not None
+    assert state["destroyed"] is True
+    assert "cookies.txt" not in res.detail
+
+    # Subsequent scenario requests carry both host & leading-dot parent cookies, not foreign ones
+    follow_resp = res.client.get("/teach/control/stream/view/id/936054184")
+    assert follow_resp.status_code == 200
+    assert "PHPSESSID5=authed_99" in captured_requests[-1]
+    assert "gc_parent=parent_ok" in captured_requests[-1]
+    assert "foreign_ad" not in captured_requests[-1]
+
+
+def test_child_process_crash_returns_error_without_empty_server_check(monkeypatch, caplog):
+    """If child dies or Pipe closes without result, log stack and never run check_auth on empty session."""
+    monkeypatch.setattr("getdump.auth.session._is_headless_linux", lambda: False)
+
+    server_calls = {"count": 0}
+    parent_conn, child_conn, _ = _make_fake_pipe_pair()
+
+    class CrashingProcess:
+        pid = 9999
+        exitcode = 139
+
+        def __init__(self, target, args):
+            self._child_conn = args[1]
 
         def start(self) -> None:
-            assert self._target is _login_process_entry
-            self._target(*self._args)
+            # Crash immediately by closing pipe without sending any result
+            self._child_conn.close()
 
         def join(self, timeout=None) -> None:
-            pipe_state["joined"] = True
+            pass
 
         def is_alive(self) -> bool:
             return False
@@ -382,21 +724,153 @@ def test_open_login_window_uses_spawn_child_process_and_pipe(monkeypatch):
             pass
 
     class FakeSpawnContext:
-        def Pipe(self, duplex: bool = False):
-            return FakeConn(is_child=False), FakeConn(is_child=True)
+        def Pipe(self, duplex: bool = True):
+            return parent_conn, child_conn
 
         def Process(self, target, args):
-            return FakeProcess(target, args)
+            return CrashingProcess(target, args)
 
     monkeypatch.setattr("getdump.auth.session.multiprocessing.get_context", lambda method: FakeSpawnContext())
+    monkeypatch.setattr(
+        "getdump.auth.session.check_auth",
+        lambda *args, **kwargs: server_calls.__setitem__("count", server_calls["count"] + 1),
+    )
 
-    res = open_login_window("school.getcourse.ru", poll_interval=0.0)
+    with caplog.at_level(logging.ERROR):
+        res = open_login_window("https://school.energybreathing.ru", poll_interval=0.0)
+
+    assert res.ok is False
+    assert res.client is None
+    assert server_calls["count"] == 0
+    assert "Вход не завершён" in res.detail
+    assert "cookies.txt" not in res.detail
+    assert any(rec.exc_info is not None for rec in caplog.records)
+
+
+def test_user_closes_window_without_login_returns_incomplete(monkeypatch):
+    """When user closes window before logging in, detail states 'Вход не завершён' without cookies.txt."""
+    monkeypatch.setattr("getdump.auth.session._is_headless_linux", lambda: False)
+
+    parent_conn, child_conn, pipe_state = _make_fake_pipe_pair()
+
+    class FakeEvent:
+        def __init__(self):
+            self._handlers = []
+
+        def __iadd__(self, fn):
+            self._handlers.append(fn)
+            return self
+
+        def fire(self):
+            for fn in self._handlers:
+                fn()
+
+    closed_evt = FakeEvent()
+
+    class FakeWindow:
+        events = SimpleNamespace(closed=closed_evt)
+
+        def get_cookies(self):
+            return []
+
+        def destroy(self):
+            closed_evt.fire()
+
+    class FakeWebview:
+        @staticmethod
+        def create_window(title, url, width=0, height=0):
+            return FakeWindow()
+
+        @staticmethod
+        def start(func, window, private_mode=False):
+            # Simulate user closing the window immediately
+            closed_evt.fire()
+            func(window)
+
+    class FakeSpawnContext:
+        def Pipe(self, duplex: bool = True):
+            return parent_conn, child_conn
+
+        def Process(self, target, args):
+            return _FakeThreadedProcess(target, args, pipe_state)
+
+    monkeypatch.setitem(sys.modules, "webview", FakeWebview)
+    monkeypatch.setattr("getdump.auth.session.multiprocessing.get_context", lambda method: FakeSpawnContext())
+
+    res = open_login_window("https://school.energybreathing.ru", poll_interval=0.0)
+    assert res.ok is False
+    assert res.client is None
+    assert "Вход не завершён" in res.detail
+    assert "cookies.txt" not in res.detail
+
+
+def test_cookie_poll_exception_retries_instead_of_exiting(monkeypatch):
+    """Transient get_cookies() exceptions during page load must retry, not abort the loop."""
+    monkeypatch.setattr("getdump.auth.session._is_headless_linux", lambda: False)
+
+    state = {"attempts": 0, "destroyed": False, "done_event": threading.Event()}
+    parent_conn, child_conn, pipe_state = _make_fake_pipe_pair()
+
+    class FakeEvent:
+        def __init__(self):
+            self._handlers = []
+
+        def __iadd__(self, fn):
+            self._handlers.append(fn)
+            return self
+
+        def fire(self):
+            for fn in self._handlers:
+                fn()
+
+    closed_evt = FakeEvent()
+
+    class FakeWindow:
+        events = SimpleNamespace(closed=closed_evt)
+
+        def get_cookies(self):
+            state["attempts"] += 1
+            if state["attempts"] <= 2:
+                raise RuntimeError("WebView still initializing")
+            return [_make_cookie("PHPSESSID5", "recovered_token", ".school.energybreathing.ru")]
+
+        def destroy(self):
+            state["destroyed"] = True
+            closed_evt.fire()
+            state["done_event"].set()
+
+    class FakeWebview:
+        @staticmethod
+        def create_window(title, url, width=0, height=0):
+            return FakeWindow()
+
+        @staticmethod
+        def start(func, window, private_mode=False):
+            func(window)
+            state["done_event"].wait(timeout=2.0)
+
+    real_build_session = build_session
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, text="OK"))
+
+    class FakeSpawnContext:
+        def Pipe(self, duplex: bool = True):
+            return parent_conn, child_conn
+
+        def Process(self, target, args):
+            return _FakeThreadedProcess(target, args, pipe_state)
+
+    monkeypatch.setitem(sys.modules, "webview", FakeWebview)
+    monkeypatch.setattr("getdump.auth.session.multiprocessing.get_context", lambda method: FakeSpawnContext())
+    monkeypatch.setattr(
+        "getdump.auth.session.build_session",
+        lambda cookies, base_domain="": real_build_session(cookies, base_domain=base_domain, transport=transport),
+    )
+
+    res = open_login_window("https://school.energybreathing.ru", poll_interval=0.0)
     assert res.ok is True
     assert res.client is not None
-    assert pipe_state["child_closed"] is True
-    assert pipe_state["joined"] is True
-    cookie_vals = [c.value for c in res.client.cookies.jar if c.name == "PHPSESSID5"]
-    assert cookie_vals == ["pipe_secret_77"]
+    assert state["attempts"] == 3
+    assert state["destroyed"] is True
 
 
 def test_open_login_window_prevents_reentrant_second_window(monkeypatch):

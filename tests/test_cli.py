@@ -297,3 +297,29 @@ def test_cli_without_cookies_uses_login_window_when_available(tmp_path: Path, mo
     captured = capsys.readouterr()
     assert "Авторизация успешна" in captured.out
     assert (out_dir / "Курс по разработке" / "01_Раздел 1" / "01_Урок 1" / "урок.md").exists()
+
+
+def test_cli_without_cookies_window_failure_skips_check_auth_and_mentions_no_cookies_txt(
+    monkeypatch, capsys
+):
+    import getdump.cli as cli_module
+    from getdump.auth.session import AuthResult
+
+    check_calls = {"count": 0}
+    monkeypatch.setattr(
+        cli_module,
+        "open_login_window",
+        lambda domain: AuthResult(ok=False, detail="Вход не завершён: окно закрыто пользователем"),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "check_auth",
+        lambda *args, **kwargs: check_calls.__setitem__("count", check_calls["count"] + 1),
+    )
+
+    exit_code = run_cli(["--url", "https://school.getcourse.ru/teach/control/training/view/id/1"])
+    assert exit_code == 2
+    assert check_calls["count"] == 0
+    captured = capsys.readouterr()
+    assert "Вход не завершён" in captured.err
+    assert "cookies.txt" not in captured.err
