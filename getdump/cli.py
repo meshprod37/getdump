@@ -128,7 +128,14 @@ def run_cli(args_list: list[str] | None = None) -> int:
         session = login_result.client
 
     print("Проверка авторизации...")
-    auth_result = check_auth(session)
+    auth_result = check_auth(
+        session,
+        failure_detail=(
+            "Не авторизован — проверьте cookies.txt"
+            if cookie_path is not None
+            else "Вход не завершён — авторизация не подтверждена"
+        ),
+    )
     if not auth_result.ok:
         sys.stderr.write(f"Ошибка авторизации: {auth_result.detail}\n")
         return 2

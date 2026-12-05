@@ -322,7 +322,14 @@ class MainWindow(ctk.CTk):
                 session = login_res.client
 
             self.queue.put(("log", "Проверка авторизации на сервере..."))
-            auth_res = check_auth(session)
+            auth_res = check_auth(
+                session,
+                failure_detail=(
+                    "Не авторизован — проверьте cookies.txt"
+                    if cookie_path
+                    else "Вход не завершён — авторизация не подтверждена"
+                ),
+            )
 
             if not auth_res.ok:
                 self.queue.put(("log", f"Проверка входа не пройдена: {auth_res.detail}"))
@@ -503,7 +510,15 @@ class MainWindow(ctk.CTk):
                     )
                 elif any(
                     marker in str(detail)
-                    for marker in ("Ошибка сети", "Окно входа", "WebView2", "pywebview", "дисплея")
+                    for marker in (
+                        "Ошибка сети",
+                        "Вход не завершён",
+                        "Окно входа",
+                        "окно входа",
+                        "WebView2",
+                        "pywebview",
+                        "дисплея",
+                    )
                 ):
                     self.auth_status_label.configure(
                         text=f"статус входа: ● {detail}",
