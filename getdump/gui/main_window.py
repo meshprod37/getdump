@@ -341,7 +341,11 @@ class MainWindow(ctk.CTk):
 
             # Proceed to scanning
             self.queue.put(("log", f"Сканирование структуры курса: {url}"))
-            course = scan_course(session, url)
+            course = scan_course(
+                session,
+                url,
+                log_cb=lambda msg: self.queue.put(("log", msg)),
+            )
 
             total_lessons = sum(len(s.lessons) for s in course.sections)
             self.queue.put(

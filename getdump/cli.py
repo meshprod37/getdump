@@ -144,7 +144,7 @@ def run_cli(args_list: list[str] | None = None) -> int:
 
     print(f"Сканирование курса: {args.url}")
     try:
-        course = scan_course(session, args.url)
+        course = scan_course(session, args.url, log_cb=print)
     except Exception as exc:
         sys.stderr.write(f"Критическая ошибка при сканировании структуры курса: {exc}\n")
         return 2

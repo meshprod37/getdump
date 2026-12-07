@@ -58,6 +58,39 @@ LESSON_URL_PATTERNS: list[str] = [
     r"(?:/pl)?/teach/control/lesson/view/id/(?P<id>\d+)",
 ]
 
+# Container (stream / course / training) URL patterns for recursive scanning.
+# Editable list: append regexes with a named (?P<id>\d+) group if a school
+# uses additional module or folder URL formats.
+CONTAINER_URL_PATTERNS: list[str] = [
+    r"(?:/pl)?/teach/control/(?P<kind>stream|course|training)/view/?\?(?:[^#]*\b)?id=(?P<id>\d+)",
+    r"(?:/pl)?/teach/control/(?P<kind>stream|course|training)/view/id/(?P<id>\d+)",
+]
+
+# Recursive container scan limits
+MAX_SCAN_DEPTH: int = 5
+MAX_CONTAINER_PAGES: int = 200
+
+# Back-link markers stripped from container pages before link extraction
+BACK_LINK_MARKERS: list[str] = [
+    "←",
+    "назад",
+    "к курсу",
+    "к материалам",
+]
+
+# Card badge/counter patterns stripped from card titles (reuses 07a badge vocabulary)
+CARD_BADGE_PATTERNS: list[str] = [
+    r"^(?:просмотрен[оаы]?|просмотрели)(?:[\s:•·\-–—/|\d]*(?:раз[а]?)?)?$",
+    r"^(?:(?:урок|модуль|курс|раздел)\s+)?пройден[оаы]?(?:[\s:•·\-–—/|\d]*)?$",
+    r"^\d+\s*(?:урок(?:а|ов)|модул(?:я|ей)|занят(?:ия|ий)|материал(?:а|ов)|задан(?:ия|ий)|просмотр(?:а|ов)?|раз[а]?)$",
+    r"^\d+\s*/\s*\d+(?:\s*(?:урок(?:а|ов)?|пройдено|просмотрено))?$",
+    r"^\d+\s+из\s+\d+(?:\s*(?:урок(?:а|ов)?|пройдено|просмотрено))?$",
+    r"^\d+\s*%$",
+    r"^(?:просмотров|уроков|модулей|пройдено)\s*[:\-–—]?\s*\d+$",
+    r"^(?:завершено|выполнено|не\s+просмотрено|не\s+пройдено|новый|новое|new|done|completed|viewed)$",
+    r"^[\s•·\-–—/|]+$",
+]
+
 # Probing lessons during scan
 SCAN_LESSONS_PROBE: int = 3
 
