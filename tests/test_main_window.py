@@ -20,8 +20,8 @@ def test_format_version():
 
 
 def test_format_window_title_uses_package_version(monkeypatch):
-    assert format_window_title() == "GetDump v0.9.11beta"
     assert format_window_title() == f"GetDump v{format_version(getdump.__version__)}"
+    assert format_window_title() == "GetDump v0.9.13beta"
 
     monkeypatch.setattr(getdump, "__version__", "9.9.9b2")
     assert format_window_title() == "GetDump v9.9.9beta2"
@@ -47,9 +47,9 @@ def test_main_window_init_sets_title_from_package_version(monkeypatch):
     monkeypatch.setattr(main_window, "install_editing_shortcuts", lambda win: None)
 
     MainWindow()
-    monkeypatch.setattr(getdump, "__version__", "0.9.12b3")
+    monkeypatch.setattr(getdump, "__version__", "0.9.14b3")
     MainWindow()
-    assert recorded_titles == ["GetDump v0.9.11beta", "GetDump v0.9.12beta3"]
+    assert recorded_titles == ["GetDump v0.9.13beta", "GetDump v0.9.14beta3"]
 
 
 def test_package_version_matches_pyproject_and_no_hardcoded_gui_version():
@@ -58,7 +58,6 @@ def test_package_version_matches_pyproject_and_no_hardcoded_gui_version():
     repo_root = Path(__file__).resolve().parent.parent
     pyproject_data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     assert getdump.__version__ == pyproject_data["project"]["version"]
-    assert getdump.__version__ == "0.9.11b0"
     assert Version(getdump.__version__) > Version("0.1.1rc3")
 
     main_window_src = (repo_root / "getdump" / "gui" / "main_window.py").read_text(

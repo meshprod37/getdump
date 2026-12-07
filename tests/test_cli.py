@@ -61,7 +61,6 @@ def test_cli_version(capsys):
     assert exc_info.value.code == 0
     captured = capsys.readouterr()
     assert f"GetDump {format_version(__version__)}" in captured.out
-    assert "GetDump 0.9.11beta" in captured.out
 
 
 def test_cli_conflicting_flags(capsys):
