@@ -42,7 +42,7 @@ jobs:
             artifact_name: getdump-win-x64
             binary_name: getdump-win-x64
             extra_args: --hidden-import webview.platforms.edgechromium
-          - os: macos-latest
+          - os: macos-15-intel
             artifact_name: getdump-macos
             binary_name: getdump-macos
             extra_args: ""
