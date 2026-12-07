@@ -63,6 +63,11 @@ def build_tree_data(course: Course) -> list[TreeNode]:
     return tree_nodes
 
 
+def format_section_label(section_node: TreeNode) -> str:
+    """Format section checkbox label with zero-padded order, title, and lesson count."""
+    return f"{section_node.order:02d}. {section_node.title} ({len(section_node.children)})"
+
+
 class CourseTreePanel(ctk.CTkScrollableFrame):
     """Panel displaying sections and lessons of the course with selection checkboxes."""
 
@@ -112,7 +117,7 @@ class CourseTreePanel(ctk.CTkScrollableFrame):
 
             sec_checkbox = ctk.CTkCheckBox(
                 self,
-                text=f"{section_node.order:02d}. {section_node.title}",
+                text=format_section_label(section_node),
                 font=ctk.CTkFont(size=13, weight="bold"),
                 variable=sec_var,
                 command=lambda s_id=section_node.id: self._on_section_toggled(s_id),
