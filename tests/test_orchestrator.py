@@ -776,3 +776,166 @@ def test_run_media_download_audio_and_video_normalized_url_and_ytdlp_error(
     assert any("HTTP Error 403: Forbidden" in line for line in err_logs)
 
 
+def test_run_media_download_passes_client_cookiejar_or_falls_back_to_cookiefile(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr("getdump.downloader.orchestrator.REQUEST_DELAY_SEC", 0.0)
+
+    html_lesson = "<html><body><div class='lesson-content'><p>Видео</p></div></body></html>"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "training" in request.url.path:
+            return httpx.Response(200, text=HTML_COURSE_PAGE)
+        return httpx.Response(200, text=html_lesson)
+
+    captured_opts_list: list[dict] = []
+
+    class SpyYoutubeDL:
+        def __init__(self, opts: dict) -> None:
+            captured_opts_list.append(opts)
+            self.logger = opts.get("logger")
+
+        def download(self, urls: list[str]) -> int:
+            out_dir = Path(captured_opts_list[-1]["outtmpl"]).parent
+            (out_dir / "video.mp4").write_bytes(b"video")
+            return 0
+
+    monkeypatch.setattr("yt_dlp.YoutubeDL", SpyYoutubeDL)
+
+    # 1. Authenticated client (window login, no cookiefile) -> cookiejar in ydl_opts
+    auth_client = httpx.Client(
+        base_url="https://school.energybreathing.ru",
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+    auth_client.cookies.set(
+        "PHPSESSID5",
+        "window-session-xyz",
+        domain="school.energybreathing.ru",
+        path="/",
+    )
+    course = scan_course(
+        auth_client,
+        "https://school.energybreathing.ru/teach/control/training/view/id/1",
+        probe_count=0,
+    )
+
+    run_media_download(
+        client=auth_client,
+        course=course,
+        selected_lesson_ids=["101"],
+        output_root=tmp_path / "run_jar",
+        cookiefile=None,
+    )
+
+    assert len(captured_opts_list) == 1
+    jar_opts = captured_opts_list[0]
+    assert "cookiejar" in jar_opts
+    assert "cookiefile" not in jar_opts
+    assert any(
+        c.name == "PHPSESSID5"
+        and c.value == "window-session-xyz"
+        and c.domain == "school.energybreathing.ru"
+        for c in jar_opts["cookiejar"]
+    )
+
+    # 2. Empty client + cookiefile -> cookiefile in ydl_opts
+    captured_opts_list.clear()
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    empty_client = httpx.Client(
+        base_url="https://school.energybreathing.ru",
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+
+    run_media_download(
+        client=empty_client,
+        course=course,
+        selected_lesson_ids=["101"],
+        output_root=tmp_path / "run_file",
+        cookiefile=cookie_file,
+    )
+
+    assert len(captured_opts_list) == 1
+    file_opts = captured_opts_list[0]
+    assert "cookiejar" not in file_opts
+    assert file_opts["cookiefile"] == str(cookie_file)
+
+
+def test_run_media_download_zero_audio_and_ytdlp_error_emits_debug_hint_and_debug_html(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr("getdump.downloader.orchestrator.REQUEST_DELAY_SEC", 0.0)
+
+    raw_lesson_html = "<!DOCTYPE html><html><body><div class='lesson-content'><p>Пусто</p></div></body></html>"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "training" in request.url.path:
+            return httpx.Response(200, text=HTML_COURSE_PAGE)
+        return httpx.Response(200, text=raw_lesson_html)
+
+    client = httpx.Client(
+        base_url="https://school.energybreathing.ru",
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+    course = scan_course(
+        client,
+        "https://school.energybreathing.ru/teach/control/training/view/id/1",
+        probe_count=0,
+    )
+
+    class LoginFailYtdl:
+        def __init__(self, opts: dict) -> None:
+            self.logger = opts["logger"]
+
+        def download(self, urls: list[str]) -> int:
+            self.logger.error(
+                "Unsupported URL: https://school.energybreathing.ru/cms/system/login?required=true"
+            )
+            return 1
+
+    # Without GETDUMP_DEBUG_HTML: _debug must NOT be created
+    monkeypatch.delenv("GETDUMP_DEBUG_HTML", raising=False)
+    out_no_debug = tmp_path / "no_debug"
+    logs_no_debug: list[str] = []
+    report = run_media_download(
+        client=client,
+        course=course,
+        selected_lesson_ids=["101"],
+        output_root=out_no_debug,
+        downloader=MediaDownloader(ytdl_cls=LoginFailYtdl, log_cb=logs_no_debug.append),
+        log_cb=logs_no_debug.append,
+    )
+
+    assert report.total_errors == 1
+    assert report.errors[0][1] == "медиа недоступно: сессия не принята (страница входа)"
+    joined_no_debug = "\n".join(logs_no_debug)
+    assert "прямых аудио найдено: 0" in joined_no_debug
+    assert "медиа не найдено: запустите с GETDUMP_DEBUG_HTML=1 и пришлите HTML урока" in joined_no_debug
+    assert not (out_no_debug / "_debug").exists()
+
+    # With GETDUMP_DEBUG_HTML=1: raw HTML saved to <output>/_debug/lesson-<id>.html, logged, excluded from manifest
+    monkeypatch.setenv("GETDUMP_DEBUG_HTML", "1")
+    out_debug = tmp_path / "with_debug"
+    logs_debug: list[str] = []
+    debug_report = run_media_download(
+        client=client,
+        course=course,
+        selected_lesson_ids=["101"],
+        output_root=out_debug,
+        downloader=MediaDownloader(ytdl_cls=LoginFailYtdl, log_cb=logs_debug.append),
+        log_cb=logs_debug.append,
+    )
+
+    debug_file = out_debug / "_debug" / "lesson-101.html"
+    assert debug_file.is_file()
+    assert debug_file.read_text(encoding="utf-8") == raw_lesson_html
+    assert any(str(debug_file) in line for line in logs_debug)
+    assert debug_report.manifest_path is not None
+    manifest_text = debug_report.manifest_path.read_text(encoding="utf-8")
+    assert "_debug" not in manifest_text
+    assert "lesson-101.html" not in manifest_text
+
+

@@ -93,3 +93,73 @@ def test_ignores_junk_and_lesson_links():
 def test_extract_media_urls_empty_html():
     assert extract_media_urls("") == []
     assert extract_media_urls("   \n\t ") == []
+
+
+def test_extract_data_config_json_js_and_hidden_tabs():
+    html = """<!DOCTYPE html>
+<html>
+<body>
+  <div class="lesson-content">
+    <div class="custom-player" data-config='{"url":"https://cdn.example.com/audio/voice.mp3"}' data-title="Голосовая практика"></div>
+    <div class="tab-pane" style="display:none">
+      <div data-config='{"url":"/pl/files/hidden_tab.m4a"}'></div>
+      <script>
+        window.audioPlayer = { file: "https:\\/\\/cdn.example.com\\/tracks\\/escaped.ogg?v=2" };
+      </script>
+    </div>
+  </div>
+</body>
+</html>
+"""
+    items = extract_media_urls(html)
+    assert items == [
+        MediaItem(
+            kind="audio",
+            url="https://cdn.example.com/audio/voice.mp3",
+            title="Голосовая практика",
+        ),
+        MediaItem(
+            kind="audio",
+            url="/pl/files/hidden_tab.m4a",
+            title="hidden_tab.m4a",
+        ),
+        MediaItem(
+            kind="audio",
+            url="https://cdn.example.com/tracks/escaped.ogg?v=2",
+            title="escaped.ogg",
+        ),
+    ]
+
+
+def test_deduplicates_across_attributes_js_and_nav_without_dropping_nav():
+    html = """<!DOCTYPE html>
+<html>
+<body>
+  <nav>
+    <a href="https://cdn.example.com/audio/nav_audio.mp3">Навигационное аудио</a>
+  </nav>
+  <div class="player"
+       data-src="https://cdn.example.com/audio/voice.mp3"
+       data-url="https://cdn.example.com/audio/voice.mp3"
+       data-config='{"url":"https://cdn.example.com/audio/voice.mp3"}'
+       data-title="Практика"></div>
+  <script>
+    var backupUrl = "https://cdn.example.com/audio/voice.mp3";
+    var navBackup = "https://cdn.example.com/audio/nav_audio.mp3";
+  </script>
+</body>
+</html>
+"""
+    items = extract_media_urls(html)
+    assert items == [
+        MediaItem(
+            kind="audio",
+            url="https://cdn.example.com/audio/nav_audio.mp3",
+            title="Навигационное аудио",
+        ),
+        MediaItem(
+            kind="audio",
+            url="https://cdn.example.com/audio/voice.mp3",
+            title="Практика",
+        ),
+    ]

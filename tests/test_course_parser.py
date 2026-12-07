@@ -726,3 +726,42 @@ def test_scan_respects_max_scan_depth(monkeypatch, caplog):
     assert "/teach/control/training/view/id/20" not in requested
     assert [sec.title for sec in course.sections] == ["Уровень 1"]
     assert any("глубин" in rec.message.lower() for rec in caplog.records)
+
+
+def test_card_title_strips_start_datetime_metadata(monkeypatch):
+    monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
+
+    html = """<!DOCTYPE html>
+    <html><body>
+      <h1>Дыхание</h1>
+      <div class="lesson-list">
+        <a href="/teach/control/lesson/view?id=501">
+          <span class="date">Дата и время начала: Вт 07 Июл 10:00</span>
+          <span class="title">Зажигание внутреннего огня</span>
+        </a>
+        <a href="/teach/control/lesson/view?id=502">
+          <span class="label">Дата и время начала:</span>
+          <span class="dt">Ср 08 Июл 19:30</span>
+          <span class="title">Вечерняя практика</span>
+        </a>
+      </div>
+    </body></html>
+    """
+
+    client = httpx.Client(
+        base_url="https://school.energybreathing.ru",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, text=html)),
+        follow_redirects=True,
+    )
+
+    course = scan_course(
+        client,
+        "https://school.energybreathing.ru/teach/control/training/view/id/99",
+        probe_count=0,
+    )
+
+    lessons = [les for sec in course.sections for les in sec.lessons]
+    assert [les.title for les in lessons] == [
+        "Зажигание внутреннего огня",
+        "Вечерняя практика",
+    ]

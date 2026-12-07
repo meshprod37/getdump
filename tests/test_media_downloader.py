@@ -269,3 +269,101 @@ def test_media_downloader_captures_logger_and_stderr_diagnostics(tmp_path: Path)
     assert "Retrying request" in joined_logs
     assert "Unsupported URL" in joined_logs
     assert "stderr diagnostic line" in joined_logs
+
+
+def test_media_downloader_cookiejar_priority_and_instance_sync(tmp_path: Path) -> None:
+    import http.cookiejar
+
+    import httpx
+
+    media_dir = tmp_path / "media"
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    client = httpx.Client(base_url="https://school.energybreathing.ru")
+    client.cookies.set(
+        "PHPSESSID5",
+        "sess-secret-123",
+        domain="school.energybreathing.ru",
+        path="/",
+    )
+
+    captured_opts: dict[str, Any] = {}
+    synced_jar = http.cookiejar.CookieJar()
+
+    class MockYtdlWithJar:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            nonlocal captured_opts
+            captured_opts = opts
+            self.cookiejar = synced_jar
+
+        def download(self, urls: list[str]) -> int:
+            (media_dir / "video.mp4").write_bytes(b"mp4-data")
+            return 0
+
+    downloader = MediaDownloader(
+        cookiefile=cookie_file,
+        cookiejar=client.cookies.jar,
+        ytdl_cls=MockYtdlWithJar,
+    )
+    result = downloader.download_lesson_media(
+        lesson_url="https://school.energybreathing.ru/teach/control/lesson/view?id=10",
+        media_dir=media_dir,
+    )
+
+    assert result.ok is True
+    assert captured_opts["cookiejar"] is client.cookies.jar
+    assert "cookiefile" not in captured_opts
+    assert any(
+        c.name == "PHPSESSID5"
+        and c.value == "sess-secret-123"
+        and c.domain == "school.energybreathing.ru"
+        for c in synced_jar
+    )
+
+
+def test_media_downloader_classifies_login_redirect_as_session_error(tmp_path: Path) -> None:
+    media_dir = tmp_path / "media"
+
+    class LoginRedirectYtdl:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.logger = opts["logger"]
+
+        def download(self, urls: list[str]) -> int:
+            self.logger.error(
+                "Unsupported URL: https://school.energybreathing.ru/cms/system/login?required=true"
+            )
+            return 1
+
+    downloader = MediaDownloader(ytdl_cls=LoginRedirectYtdl)
+    result = downloader.download_lesson_media(
+        lesson_url="https://school.energybreathing.ru/teach/control/lesson/view?id=10",
+        media_dir=media_dir,
+    )
+
+    assert result.ok is False
+    assert result.error == "медиа недоступно: сессия не принята (страница входа)"
+
+
+def test_media_downloader_classifies_login_url_in_info_log_with_generic_error(tmp_path: Path) -> None:
+    media_dir = tmp_path / "media"
+
+    class SplitLoginErrorYtdl:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.logger = opts["logger"]
+
+        def download(self, urls: list[str]) -> int:
+            self.logger.info(
+                "Extracting URL: https://school.energybreathing.ru/cms/system/login?required=true"
+            )
+            self.logger.error("Unsupported URL")
+            return 0
+
+    downloader = MediaDownloader(ytdl_cls=SplitLoginErrorYtdl)
+    result = downloader.download_lesson_media(
+        lesson_url="https://school.energybreathing.ru/teach/control/lesson/view?id=10",
+        media_dir=media_dir,
+    )
+
+    assert result.ok is False
+    assert result.error == "медиа недоступно: сессия не принята (страница входа)"
