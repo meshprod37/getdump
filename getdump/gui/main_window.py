@@ -9,7 +9,7 @@ from tkinter import filedialog
 import customtkinter as ctk
 import httpx
 
-from getdump import __version__
+import getdump
 from getdump.auth.session import (
     build_session,
     check_auth,
@@ -28,13 +28,18 @@ from getdump.gui.shortcuts import install_editing_shortcuts
 logger = logging.getLogger(__name__)
 
 
+def format_window_title() -> str:
+    """Return the main window title using getdump.__version__ as single source of truth."""
+    return f"GetDump v{getdump.__version__}"
+
+
 class MainWindow(ctk.CTk):
     """Main application window following §8 ARCHITECTURE.md layout."""
 
     def __init__(self):
         super().__init__()
 
-        self.title(f"GetDump v{__version__}")
+        self.title(format_window_title())
         self.geometry("860x720")
         self.minsize(740, 580)
 
