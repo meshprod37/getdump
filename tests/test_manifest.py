@@ -2,9 +2,12 @@
 
 from pathlib import Path
 
+from getdump.crawler.course_parser import scan_course
 from getdump.crawler.models import Course, Lesson, Section
+from getdump.downloader.naming import sanitize_name
 from getdump.downloader.orchestrator import DownloadReport
-from getdump.storage.manifest import write_manifest
+from getdump.gui.course_tree import build_tree_data
+from getdump.storage.manifest import write_manifest, write_section_indexes
 
 
 def _build_dummy_course() -> Course:
@@ -123,3 +126,109 @@ def test_write_manifest_overwrites_on_subsequent_call(tmp_path: Path):
     content2 = manifest_path2.read_text(encoding="utf-8")
     assert "- Медиа: 1" in content2
     assert "- media/lecture.mp4" in content2
+
+
+def test_write_section_indexes_creates_and_overwrites_existing_sections_only(tmp_path: Path):
+    course = _build_dummy_course()
+    course_dir = tmp_path / "Архитектура Систем"
+    sec1_dir = course_dir / "01_Теоретический блок"
+    les1_dir = sec1_dir / "01_Введение в курс"
+    les1_dir.mkdir(parents=True, exist_ok=True)
+    (les1_dir / "урок.md").write_text("# Введение", encoding="utf-8")
+    (les1_dir / "опросы.md").write_text("# Опрос", encoding="utf-8")
+    (les1_dir / "files").mkdir()
+    (les1_dir / "files" / "slides.pdf").write_bytes(b"pdf")
+
+    # Section 2 does NOT exist on disk (e.g. partial download of only section 1)
+    sec2_dir = course_dir / "02_Практический блок"
+    assert not sec2_dir.exists()
+
+    written = write_section_indexes(course, tmp_path)
+    assert written == [sec1_dir / "index.md"]
+    assert not sec2_dir.exists()
+
+    text1 = (sec1_dir / "index.md").read_text(encoding="utf-8")
+    assert text1.startswith("# Теоретический блок\n")
+    assert "- [01_Введение в курс](01_Введение в курс/урок.md) — files (1 файлов), опросы.md" in text1
+    assert "index.md" not in text1
+
+    # Add media and second lesson, re-run must overwrite index.md cleanly
+    (les1_dir / "media").mkdir()
+    (les1_dir / "media" / "01_Введение в курс.mp3").write_bytes(b"mp3")
+    les2_dir = sec1_dir / "02_Основы архитектуры"
+    les2_dir.mkdir()
+    (les2_dir / "урок.md").write_text("# Основы", encoding="utf-8")
+    (les2_dir / "тесты.md").write_text("# Тест", encoding="utf-8")
+
+    written2 = write_section_indexes(course, tmp_path)
+    assert written2 == [sec1_dir / "index.md"]
+    text2 = (sec1_dir / "index.md").read_text(encoding="utf-8")
+    assert (
+        "- [01_Введение в курс](01_Введение в курс/урок.md) — "
+        "media (1 файлов), files (1 файлов), опросы.md"
+    ) in text2
+    assert "- [02_Основы архитектуры](02_Основы архитектуры/урок.md) — тесты.md" in text2
+    assert "index.md" not in text2
+
+
+def test_manifest_and_section_indexes_match_gui_tree_after_nested_scan(tmp_path: Path, monkeypatch):
+    import re
+
+    import httpx
+
+    monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
+
+    pages = {
+        "/teach/control/stream/view/id/1": """<!DOCTYPE html><html><body>
+            <h1>Библиотека</h1>
+            <a href="/teach/control/lesson/view?id=901">Книга: Хроники</a>
+            <a href="/teach/control/training/view/id/10">ИЮЛЬ 2026: МАНИПУРА</a>
+            <a href="/teach/control/training/view/id/20">АВГУСТ 2026: АНАХАТА</a>
+        </body></html>""",
+        "/teach/control/training/view/id/10": """<!DOCTYPE html><html><body>
+            <h1>ИЮЛЬ 2026: МАНИПУРА</h1>
+            <a href="/teach/control/lesson/view?id=101">Расписание июля</a>
+            <a href="/teach/control/stream/view/id/100">Практики июля</a>
+        </body></html>""",
+        "/teach/control/stream/view/id/100": """<!DOCTYPE html><html><body>
+            <h1>Практики июля</h1>
+            <a href="/teach/control/lesson/view?id=102">Практика 01</a>
+            <a href="/teach/control/lesson/view?id=103">Практика 02</a>
+        </body></html>""",
+        "/teach/control/training/view/id/20": """<!DOCTYPE html><html><body>
+            <h1>АВГУСТ 2026: АНАХАТА</h1>
+            <a href="/teach/control/lesson/view?id=201">Урок 1</a>
+            <a href="/teach/control/lesson/view?id=202">Урок 2</a>
+        </body></html>""",
+    }
+    client = httpx.Client(
+        base_url="https://school.energybreathing.ru",
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, text=pages[req.url.path])),
+        follow_redirects=True,
+    )
+    course = scan_course(
+        client,
+        "https://school.energybreathing.ru/teach/control/stream/view/id/1",
+        probe_count=0,
+    )
+
+    tree = build_tree_data(course)
+    manifest_path = write_manifest(course, tmp_path)
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+
+    # Parse sections and lessons from manifest and compare exact order & composition with GUI tree
+    manifest_sections: list[tuple[str, list[str]]] = []
+    for line in manifest_text.splitlines():
+        sec_match = re.match(r"^## \d+_(.+)$", line)
+        if sec_match:
+            manifest_sections.append((sec_match.group(1), []))
+            continue
+        les_match = re.match(r"^### \d+_(.+)$", line)
+        if les_match and manifest_sections:
+            manifest_sections[-1][1].append(les_match.group(1))
+
+    gui_sections = [
+        (sanitize_name(sec.title), [sanitize_name(les.title) for les in sec.children])
+        for sec in tree
+    ]
+    assert manifest_sections == gui_sections

@@ -399,3 +399,40 @@ def test_media_downloader_empty_player_title_falls_back_to_lesson_dir_name(tmp_p
     assert result.files == [media_dir / "01_Урок медитации.mp4"]
     assert (media_dir / "01_Урок медитации.mp4").read_bytes() == b"video-bytes"
     assert not (media_dir / "NA.mp4").exists()
+
+
+def test_media_downloader_logs_final_filename_and_postprocessor_hook(tmp_path: Path) -> None:
+    media_dir = tmp_path / "media"
+    log_lines: list[str] = []
+    progress_events: list[dict[str, Any]] = []
+
+    class MergingYtdl:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = opts
+
+        def download(self, urls: list[str]) -> int:
+            merged_path = media_dir / "Итоговая лекция.mp4"
+            merged_path.write_bytes(b"merged-mp4")
+            for pp_hook in self.opts.get("postprocessor_hooks", []):
+                pp_hook(
+                    {
+                        "status": "finished",
+                        "postprocessor": "Merger",
+                        "info_dict": {"filepath": str(merged_path), "title": "Итоговая лекция"},
+                    }
+                )
+            return 0
+
+    downloader = MediaDownloader(ytdl_cls=MergingYtdl, log_cb=log_lines.append)
+    result = downloader.download_lesson_media(
+        lesson_url="https://player02.getcourse.ru/embed/777",
+        media_dir=media_dir,
+        progress_cb=progress_events.append,
+    )
+
+    assert result.ok is True
+    assert result.files == [media_dir / "Итоговая лекция.mp4"]
+    assert any("Итоговая лекция.mp4" in line for line in log_lines)
+    assert any(
+        ev.get("filename") == str(media_dir / "Итоговая лекция.mp4") for ev in progress_events
+    )

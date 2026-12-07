@@ -578,6 +578,14 @@ def test_attachment_download_in_run_text_download(tmp_path: Path, monkeypatch):
     manifest_text = report.manifest_path.read_text(encoding="utf-8")
     assert "- Вложений: 1" in manifest_text
 
+    # Section index.md should be generated only for downloaded section
+    sec1_index = tmp_path / "Тестовый Курс" / "01_Раздел 1" / "index.md"
+    sec2_index = tmp_path / "Тестовый Курс" / "02_Раздел 2" / "index.md"
+    assert sec1_index.is_file()
+    assert not sec2_index.exists()
+    sec1_index_text = sec1_index.read_text(encoding="utf-8")
+    assert "- [01_Урок 1](01_Урок 1/урок.md) — files (1 файлов)" in sec1_index_text
+
 
 def test_run_media_download_direct_audio_and_html_skip(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("getdump.downloader.orchestrator.REQUEST_DELAY_SEC", 0.0)
@@ -1103,5 +1111,7 @@ def test_run_media_download_two_mp3_files_and_eight_lesson_section_criterion(
     assert str(les1_mp3) in joined_logs
     assert "встроенное видео не найдено" in joined_logs
     assert "медиа не найдено" in joined_logs
+    assert "Индекс раздела:" in joined_logs
+    assert (course_dir / "index.md").is_file()
 
 

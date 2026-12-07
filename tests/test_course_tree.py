@@ -1,7 +1,9 @@
 """Unit tests for course tree data builder."""
 
+import customtkinter as ctk
+
 from getdump.crawler.models import Course, Lesson, Section
-from getdump.gui.course_tree import build_tree_data
+from getdump.gui.course_tree import CourseTreePanel, TreeNode, build_tree_data, format_section_label
 
 
 def test_build_tree_data_order():
@@ -75,3 +77,91 @@ def test_build_tree_data_empty_course():
     course = Course(id="c1", title="Пустой курс", url="http://example.com", sections=[])
     tree = build_tree_data(course)
     assert tree == []
+
+
+def test_format_section_label_shows_lesson_count():
+    node = TreeNode(
+        id="s12",
+        title="Практики июля_Манипура",
+        node_type="section",
+        order=12,
+        children=[
+            TreeNode(id=f"l{i}", title=f"Урок {i}", node_type="lesson", order=i)
+            for i in range(1, 9)
+        ],
+    )
+    assert format_section_label(node) == "12. Практики июля_Манипура (8)"
+
+
+def test_course_tree_panel_section_label_and_cascade_checkbox(monkeypatch):
+    class FakeVar:
+        def __init__(self, value: bool = True) -> None:
+            self._value = value
+
+        def get(self) -> bool:
+            return self._value
+
+        def set(self, value: bool) -> None:
+            self._value = bool(value)
+
+    created_checkboxes: list[dict] = []
+
+    class FakeCheckBox:
+        def __init__(self, master, **kwargs) -> None:
+            self.kwargs = kwargs
+            created_checkboxes.append(kwargs)
+
+        def grid(self, *args, **kwargs) -> None:
+            pass
+
+        def destroy(self) -> None:
+            pass
+
+    class FakeLabel:
+        def __init__(self, master, **kwargs) -> None:
+            pass
+
+        def grid(self, *args, **kwargs) -> None:
+            pass
+
+        def grid_forget(self) -> None:
+            pass
+
+    def fake_frame_init(self, master, **kwargs) -> None:
+        pass
+
+    monkeypatch.setattr(ctk.CTkScrollableFrame, "__init__", fake_frame_init)
+    monkeypatch.setattr(ctk, "BooleanVar", FakeVar)
+    monkeypatch.setattr(ctk, "CTkCheckBox", FakeCheckBox)
+    monkeypatch.setattr(ctk, "CTkLabel", FakeLabel)
+    monkeypatch.setattr(ctk, "CTkFont", lambda **kw: kw)
+    monkeypatch.setattr(CourseTreePanel, "grid_columnconfigure", lambda self, *a, **kw: None)
+
+    selection_events: list[int] = []
+    panel = CourseTreePanel(None, on_selection_change=lambda: selection_events.append(1))
+
+    sec = Section(
+        id="s1",
+        title="Практики июля_Манипура",
+        order=12,
+        lessons=[
+            Lesson(id="101", title="Урок 1", url="https://example.com/101", order=1),
+            Lesson(id="102", title="Урок 2", url="https://example.com/102", order=2),
+        ],
+    )
+    course = Course(id="c1", title="Курс", url="https://example.com", sections=[sec])
+    panel.populate(build_tree_data(course))
+
+    assert created_checkboxes[0]["text"] == "12. Практики июля_Манипура (2)"
+    assert panel.get_selected_lesson_ids() == ["101", "102"]
+
+    # Toggle section checkbox off -> cascades to all lessons
+    panel._section_vars["s1"].set(False)
+    created_checkboxes[0]["command"]()
+    assert panel.get_selected_lesson_ids() == []
+
+    # Toggle section checkbox back on -> cascades to all lessons
+    panel._section_vars["s1"].set(True)
+    created_checkboxes[0]["command"]()
+    assert panel.get_selected_lesson_ids() == ["101", "102"]
+    assert len(selection_events) >= 3
