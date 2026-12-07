@@ -349,13 +349,21 @@ def _find_section_for_anchor(anchor: Tag, course_title: str) -> tuple[str, str]:
                 return sec_id, title
 
     # 2. Check previous heading sibling or predecessor in document
-    prev_heading = anchor.find_previous(["h2", "h3", "h4"])
-    if (
-        prev_heading
-        and prev_heading.name != "h1"
-        and not any(p is anchor for p in prev_heading.parents)
-    ):
-        sec_title = prev_heading.get_text(strip=True)
+    #    (skip headings inside anchors or single-item cards, which are item titles)
+    for prev_heading in anchor.find_all_previous(["h2", "h3", "h4"]):
+        if any(p is anchor for p in prev_heading.parents):
+            continue
+        if prev_heading.find_parent("a") is not None:
+            continue
+        card_parent = prev_heading.find_parent(
+            class_=lambda c: bool(c)
+            and any("card" in cls.lower() for cls in (c if isinstance(c, list) else [c]))
+        )
+        if card_parent is not None and _count_distinct_target_links(card_parent) <= 1:
+            continue
+        sec_title = _clean_text_parts(prev_heading.stripped_strings) or prev_heading.get_text(
+            strip=True
+        )
         sec_id = str(id(prev_heading))
         return sec_id, sec_title
 
