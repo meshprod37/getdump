@@ -11,7 +11,6 @@ from typing import Any
 
 import httpx
 
-from getdump.auth.session import extract_base_domain
 from getdump.config import (
     ATTACHMENT_EXTENSIONS,
     DEFAULT_LESSON_FILENAME,
@@ -22,14 +21,13 @@ from getdump.config import (
     MEDIA_MAX_SIZE_MB,
     REQUEST_DELAY_SEC,
 )
-from getdump.crawler.course_parser import normalize_lesson_url_for_ytdlp
 from getdump.crawler.lesson_fetcher import fetch_lesson_page
 from getdump.crawler.models import Course, Lesson
 from getdump.downloader.file_downloader import write_binary_file, write_text_file
 from getdump.downloader.media_downloader import MediaDownloader
 from getdump.downloader.naming import format_numbered_name, sanitize_name
 from getdump.extractors.attachments import extract_attachments
-from getdump.extractors.media_finder import MediaItem, extract_media_urls
+from getdump.extractors.media_finder import MediaItem, extract_embed_urls, extract_media_urls
 from getdump.extractors.quiz_extractor import (
     parse_poll,
     parse_quiz,
@@ -423,50 +421,39 @@ class MediaReport:
         return len(self.errors)
 
 
-def _resolve_audio_filename(item: MediaItem, audio_url: str, content_type: str) -> str:
-    """Build target filename giving Content-Type extension priority over URL extension."""
+def _resolve_audio_filename(
+    lesson_base: str,
+    item_index: int,
+    audio_url: str,
+    content_type: str,
+) -> str:
+    """Build target audio filename from lesson folder basename and Content-Type/URL extension."""
     valid_exts = {f".{ext.lower().lstrip('.')}" for ext in MEDIA_AUDIO_EXTENSIONS}
     parsed_url = urllib.parse.urlparse(audio_url)
-    url_basename = Path(urllib.parse.unquote(parsed_url.path)).name
     url_ext = Path(urllib.parse.unquote(parsed_url.path)).suffix.lower()
 
-    file_name = item.title.strip() if item.title else ""
-    if not file_name or file_name == "audio":
-        file_name = url_basename or "audio"
+    safe_base = sanitize_name(lesson_base, fallback="audio")
+    stem = safe_base if item_index <= 1 else f"{safe_base}_{item_index}"
 
     mime_ext = AUDIO_MIME_TO_EXT.get(content_type)
-    current_suffix = Path(file_name).suffix.lower()
-
-    if mime_ext:
-        if current_suffix in valid_exts:
-            if current_suffix != mime_ext:
-                file_name = f"{Path(file_name).stem}{mime_ext}"
-        elif not file_name.lower().endswith(mime_ext):
-            file_name = f"{file_name}{mime_ext}"
-    elif url_ext in valid_exts and current_suffix not in valid_exts:
-        file_name = f"{file_name}{url_ext}"
-
-    return file_name
+    ext = mime_ext or (url_ext if url_ext in valid_exts else "")
+    return sanitize_name(f"{stem}{ext}", fallback="audio")
 
 
 def _find_existing_audio_match(
-    item: MediaItem,
-    audio_url: str,
+    lesson_base: str,
+    item_index: int,
     existing_before: list[Path],
 ) -> Path | None:
-    """Return pre-existing completed audio file matching *item* if already downloaded."""
+    """Return pre-existing completed audio file matching lesson audio slot if already downloaded."""
     if not existing_before:
         return None
     audio_exts = {f".{ext.lower().lstrip('.')}" for ext in MEDIA_AUDIO_EXTENSIONS}
-    candidate = _resolve_audio_filename(item, audio_url, "")
-    safe_candidate = sanitize_name(candidate, fallback="audio")
-    safe_lower = safe_candidate.lower()
-    stem_lower = Path(safe_candidate).stem.lower()
+    safe_base = sanitize_name(lesson_base, fallback="audio")
+    expected_stem = (safe_base if item_index <= 1 else f"{safe_base}_{item_index}").lower()
 
     for existing in existing_before:
-        if existing.name.lower() == safe_lower:
-            return existing
-        if existing.suffix.lower() in audio_exts and existing.stem.lower() == stem_lower:
+        if existing.suffix.lower() in audio_exts and existing.stem.lower() == expected_stem:
             return existing
     return None
 
@@ -474,7 +461,7 @@ def _find_existing_audio_match(
 def _download_direct_audio_items(
     client: httpx.Client,
     lesson: Lesson,
-    normalized_url: str,
+    base_url: str,
     media_items: list[MediaItem],
     media_dir: Path,
     existing_before: list[Path],
@@ -488,14 +475,18 @@ def _download_direct_audio_items(
     downloaded_paths: list[Path] = []
     skipped_paths: list[Path] = []
     max_bytes = MEDIA_MAX_SIZE_MB * 1024 * 1024
+    lesson_base = sanitize_name(media_dir.parent.name, fallback="audio")
+    saved_or_skipped_count = 0
 
     for item in media_items:
         try:
-            audio_url = urllib.parse.urljoin(normalized_url or str(client.base_url or ""), item.url)
+            audio_url = urllib.parse.urljoin(base_url, item.url)
+            next_index = saved_or_skipped_count + 1
 
-            already_present = _find_existing_audio_match(item, audio_url, existing_before)
+            already_present = _find_existing_audio_match(lesson_base, next_index, existing_before)
             if already_present is not None:
                 skipped_paths.append(already_present)
+                saved_or_skipped_count += 1
                 emit_log(
                     logging.INFO,
                     f"  Пропущено аудио (уже существует): {already_present.name}",
@@ -531,12 +522,13 @@ def _download_direct_audio_items(
                 report.errors.append((lesson.title, err_msg))
                 continue
 
-            file_name = _resolve_audio_filename(item, audio_url, ct)
+            file_name = _resolve_audio_filename(lesson_base, next_index, audio_url, ct)
             written_file = write_binary_file(media_dir / file_name, content)
             downloaded_paths.append(written_file)
+            saved_or_skipped_count += 1
             report.downloaded.append(written_file)
             report.audio_files_written += 1
-            emit_log(logging.INFO, f"  Скачано аудио: {written_file.name}")
+            emit_log(logging.INFO, f"  Скачано аудио: {audio_url} -> {written_file}")
 
             if progress_cb:
                 progress_cb(lesson_idx, total_lessons, lesson.title, written_file.name)
@@ -636,10 +628,6 @@ def run_media_download(
     ):
         downloader.cookiejar = client_jar
 
-    base_domain = extract_base_domain(
-        str(client.base_url) if client.base_url else (course.url or "")
-    )
-
     for idx, lesson in enumerate(target_lessons, start=1):
         lesson_dir = lesson_paths.get(lesson.id)
         if not lesson_dir:
@@ -660,8 +648,7 @@ def run_media_download(
             if progress_cb:
                 progress_cb(idx, total, lesson.title, "")
 
-            lesson_domain = base_domain or extract_base_domain(lesson.url)
-            normalized_url = normalize_lesson_url_for_ytdlp(lesson.url, lesson_domain)
+            base_url = lesson.url or str(client.base_url or "")
 
             lesson_html: str | None = None
             try:
@@ -685,7 +672,7 @@ def run_media_download(
             audio_downloaded, audio_skipped = _download_direct_audio_items(
                 client=client,
                 lesson=lesson,
-                normalized_url=normalized_url,
+                base_url=base_url,
                 media_items=media_items,
                 media_dir=media_dir,
                 existing_before=existing_before,
@@ -703,41 +690,59 @@ def run_media_download(
                         report.skipped.append(skipped_path)
                         existing_skipped.add(skipped_path)
 
-            if audio_downloaded and hasattr(downloader, "set_ignored_existing"):
-                downloader.set_ignored_existing(set(audio_downloaded))
-
-            try:
-                result = downloader.download_lesson_media(
-                    lesson_url=normalized_url,
-                    media_dir=media_dir,
-                    progress_cb=hook,
+            embed_urls = extract_embed_urls(lesson_html) if lesson_html else []
+            if not embed_urls:
+                emit_log(
+                    logging.INFO,
+                    f"[{idx}/{total}] {lesson.title}: встроенное видео не найдено",
                 )
-            finally:
-                if hasattr(downloader, "set_ignored_existing"):
-                    downloader.set_ignored_existing(None)
-
-            if result.ok:
-                known_downloaded = set(report.downloaded)
-                known_skipped = set(report.skipped)
-                if result.skipped:
-                    for file_path in result.files:
-                        if file_path not in known_downloaded and file_path not in known_skipped:
-                            report.skipped.append(file_path)
-                            known_skipped.add(file_path)
-                else:
-                    for file_path in result.files:
-                        if file_path not in known_downloaded:
-                            report.downloaded.append(file_path)
-                            known_downloaded.add(file_path)
-            else:
-                err_msg = result.error or "Ошибка скачивания медиа"
-                emit_log(logging.ERROR, f"Ошибка медиа ({lesson.title}): {err_msg}")
                 if len(media_items) == 0:
                     emit_log(
-                        logging.WARNING,
-                        f"[{idx}/{total}] {lesson.title}: медиа не найдено: запустите с GETDUMP_DEBUG_HTML=1 и пришлите HTML урока",
+                        logging.INFO,
+                        f"[{idx}/{total}] {lesson.title}: медиа не найдено",
                     )
-                report.errors.append((lesson.title, err_msg))
+            else:
+                emit_log(
+                    logging.INFO,
+                    f"[{idx}/{total}] {lesson.title}: найдено встроенных видео: {len(embed_urls)}",
+                )
+                lesson_ignored: set[Path] = set(audio_downloaded) | set(audio_skipped)
+                for raw_embed_url in embed_urls:
+                    embed_url = urllib.parse.urljoin(base_url, raw_embed_url)
+                    if lesson_ignored and hasattr(downloader, "set_ignored_existing"):
+                        downloader.set_ignored_existing(lesson_ignored)
+
+                    try:
+                        result = downloader.download_lesson_media(
+                            lesson_url=embed_url,
+                            media_dir=media_dir,
+                            progress_cb=hook,
+                        )
+                    finally:
+                        if hasattr(downloader, "set_ignored_existing"):
+                            downloader.set_ignored_existing(None)
+
+                    if result.ok:
+                        known_downloaded = set(report.downloaded)
+                        known_skipped = set(report.skipped)
+                        if result.skipped:
+                            for file_path in result.files:
+                                if (
+                                    file_path not in known_downloaded
+                                    and file_path not in known_skipped
+                                ):
+                                    report.skipped.append(file_path)
+                                    known_skipped.add(file_path)
+                        else:
+                            for file_path in result.files:
+                                lesson_ignored.add(file_path)
+                                if file_path not in known_downloaded:
+                                    report.downloaded.append(file_path)
+                                    known_downloaded.add(file_path)
+                    else:
+                        err_msg = result.error or "Ошибка скачивания медиа"
+                        emit_log(logging.ERROR, f"Ошибка медиа ({lesson.title}): {err_msg}")
+                        report.errors.append((lesson.title, err_msg))
 
             if REQUEST_DELAY_SEC > 0 and idx < total:
                 time.sleep(REQUEST_DELAY_SEC)

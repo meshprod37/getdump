@@ -3,7 +3,6 @@
 from getdump.crawler.course_parser import (
     extract_lesson_id,
     is_lesson_url,
-    normalize_lesson_url_for_ytdlp,
     scan_course,
 )
 from getdump.crawler.lesson_fetcher import fetch_lesson_page
@@ -17,6 +16,5 @@ __all__ = [
     "extract_lesson_id",
     "fetch_lesson_page",
     "is_lesson_url",
-    "normalize_lesson_url_for_ytdlp",
     "scan_course",
 ]

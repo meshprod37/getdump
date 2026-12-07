@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from getdump.config import LOGIN_PATH_MARKER
+from getdump.downloader.naming import resolve_collision, sanitize_name
 
 logger = logging.getLogger(__name__)
 
@@ -184,15 +185,25 @@ class MediaDownloader:
         elif self.cookiefile and self.cookiefile.is_file():
             ydl_opts["cookiefile"] = str(self.cookiefile)
 
-        if progress_cb:
+        saw_empty_title = False
 
-            def _hook(d: dict[str, Any]) -> None:
+        def _hook(d: dict[str, Any]) -> None:
+            nonlocal saw_empty_title
+            info_dict = d.get("info_dict")
+            if isinstance(info_dict, dict):
+                raw_title = info_dict.get("title")
+                if raw_title is None or not str(raw_title).strip():
+                    saw_empty_title = True
+            filename = d.get("filename")
+            if filename and Path(str(filename)).stem in ("NA", ""):
+                saw_empty_title = True
+            if progress_cb:
                 try:
                     progress_cb(d)
                 except Exception:
                     pass
 
-            ydl_opts["progress_hooks"] = [_hook]
+        ydl_opts["progress_hooks"] = [_hook]
 
         # 4. Resolve YoutubeDL class
         ytdl_cls = self._ytdl_cls
@@ -254,7 +265,27 @@ class MediaDownloader:
         # 6. Check downloaded files
         downloaded = self._check_non_ignored_media(media_dir)
         if downloaded:
-            return MediaResult(ok=True, files=downloaded, skipped=False, error=None)
+            fallback_base = sanitize_name(media_dir.parent.name, fallback="video")
+            final_files: list[Path] = []
+            for file_path in downloaded:
+                stem_lower = file_path.stem.lower()
+                is_empty_title_file = file_path.stem in ("NA", "") or (
+                    saw_empty_title
+                    and stem_lower in ("na", "video", "untitled", "unnamed", "")
+                )
+                if is_empty_title_file:
+                    existing_names = {
+                        p.name for p in media_dir.iterdir() if p != file_path
+                    }
+                    target_name = resolve_collision(
+                        f"{fallback_base}{file_path.suffix}", existing_names
+                    )
+                    target_path = media_dir / target_name
+                    file_path.replace(target_path)
+                    final_files.append(target_path)
+                else:
+                    final_files.append(file_path)
+            return MediaResult(ok=True, files=final_files, skipped=False, error=None)
 
         if retcode != 0 or yt_logger.errors:
             raw_err_msg = (
