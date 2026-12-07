@@ -5,7 +5,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from getdump import __version__
+from getdump import __version__, format_version
 from getdump.cli import create_parser, run_cli
 
 HTML_TRAINING_PAGE = """<!DOCTYPE html>
@@ -60,7 +60,8 @@ def test_cli_version(capsys):
         run_cli(["--version"])
     assert exc_info.value.code == 0
     captured = capsys.readouterr()
-    assert f"GetDump {__version__}" in captured.out
+    assert f"GetDump {format_version(__version__)}" in captured.out
+    assert "GetDump 0.9.11beta" in captured.out
 
 
 def test_cli_conflicting_flags(capsys):

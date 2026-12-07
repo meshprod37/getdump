@@ -4,7 +4,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from getdump import __version__
+import getdump
 from getdump.auth.session import (
     build_session,
     check_auth,
@@ -66,7 +66,7 @@ def create_parser() -> argparse.ArgumentParser:
         "--version",
         "-v",
         action="version",
-        version=f"GetDump {__version__}",
+        version=f"GetDump {getdump.format_version(getdump.__version__)}",
         help="Показать версию приложения и выйти",
     )
     return parser

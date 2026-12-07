@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "getdump"
-version = "0.1.1rc4"
+version = "0.9.11b0"
 description = "Desktop and CLI application for saving GetCourse materials into organized folder hierarchies"
 readme = "README.md"
 authors = [{ name = "markpekun" }]

@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 def format_window_title() -> str:
     """Return the main window title using getdump.__version__ as single source of truth."""
-    return f"GetDump v{getdump.__version__}"
+    return f"GetDump v{getdump.format_version(getdump.__version__)}"
 
 
 class MainWindow(ctk.CTk):
