@@ -119,6 +119,12 @@ MEDIA_AUDIO_SELECTORS: list[str] = [
     "a[href]",
 ]
 MEDIA_MAX_SIZE_MB: int = 500
+EMBED_URL_MARKERS: list[str] = [
+    "player02.getcourse.ru",
+    "cf-api-2.vhcdn.com",
+    "player.kinescope.io",
+    "kinescope.pro",
+]
 
 # HTTP headers
 DEFAULT_USER_AGENT: str = (

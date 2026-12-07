@@ -9,7 +9,11 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup, Tag
 
-from getdump.config import MEDIA_AUDIO_EXTENSIONS, MEDIA_AUDIO_SELECTORS
+from getdump.config import (
+    EMBED_URL_MARKERS,
+    MEDIA_AUDIO_EXTENSIONS,
+    MEDIA_AUDIO_SELECTORS,
+)
 from getdump.extractors.attachments import is_lesson_link
 
 logger = logging.getLogger(__name__)
@@ -246,3 +250,38 @@ def extract_media_urls(lesson_html: str) -> list[MediaItem]:
             items.append(MediaItem(kind="audio", url=url, title=_url_basename_title(url)))
 
     return items
+
+
+def extract_embed_urls(lesson_html: str) -> list[str]:
+    """Extract embedded player iframe ``src`` URLs matching :data:`EMBED_URL_MARKERS`.
+
+    Matches ``iframe[src]`` case-insensitively across the entire DOM tree,
+    filtering out service URLs and deduplicating while preserving DOM order.
+    """
+    if not lesson_html or not lesson_html.strip():
+        return []
+
+    markers = [m.lower() for m in EMBED_URL_MARKERS if m.strip()]
+    if not markers:
+        return []
+
+    try:
+        soup = BeautifulSoup(lesson_html, "lxml")
+    except Exception:
+        soup = BeautifulSoup(lesson_html, "html.parser")
+
+    seen: set[str] = set()
+    urls: list[str] = []
+    for iframe in soup.select("iframe[src]"):
+        src = _attr_str(iframe, "src")
+        if not src or _is_ignored_url(src):
+            continue
+        src_lower = src.lower()
+        if not any(marker in src_lower for marker in markers):
+            continue
+        if src in seen:
+            continue
+        seen.add(src)
+        urls.append(src)
+
+    return urls
