@@ -134,6 +134,7 @@ class _QueueItem:
     url: str
     card_title: str
     depth: int
+    root_section_key: str | None = None
 
 
 def _clean_text_parts(strings: Iterable[str]) -> str:
@@ -590,6 +591,8 @@ def _scan_containers_bfs(
         unrecognized_hrefs: list[str] = []
         lesson_links_found = 0
         container_links_found = 0
+        merged_lessons_count = 0
+        target_section_key = item.root_section_key or item.key
         url_base = final_url or base_domain or entry_url
 
         for anchor in soup.find_all("a"):
@@ -642,7 +645,7 @@ def _scan_containers_bfs(
                         )
                     )
                 else:
-                    target_sec = child_sections_map[item.key]
+                    target_sec = child_sections_map[target_section_key]
                     target_sec.lessons.append(
                         Lesson(
                             id=lesson_id,
@@ -651,6 +654,8 @@ def _scan_containers_bfs(
                             order=len(target_sec.lessons) + 1,
                         )
                     )
+                    if item.depth >= 2:
+                        merged_lessons_count += 1
                 continue
 
             child_key = _extract_container_key(href)
@@ -665,22 +670,29 @@ def _scan_containers_bfs(
 
                 child_id = extract_container_id(href) or child_key
                 card_title = _extract_link_title(anchor, fallback=f"Модуль {child_id}")
-                sec_id = child_id if child_id not in child_sections_map else child_key
-                child_sections_map[child_key] = Section(
-                    id=sec_id,
-                    title=card_title,
-                    order=0,
-                    lessons=[],
-                )
-                child_sections_order.append(child_key)
+                next_depth = item.depth + 1
 
-                if item.depth + 1 <= MAX_SCAN_DEPTH:
+                if item.depth == 0:
+                    sec_id = child_id if child_id not in child_sections_map else child_key
+                    child_sections_map[child_key] = Section(
+                        id=sec_id,
+                        title=card_title,
+                        order=0,
+                        lessons=[],
+                    )
+                    child_sections_order.append(child_key)
+                    next_root_key = child_key
+                else:
+                    next_root_key = target_section_key
+
+                if next_depth <= MAX_SCAN_DEPTH:
                     queue.append(
                         _QueueItem(
                             key=child_key,
                             url=child_url,
                             card_title=card_title,
-                            depth=item.depth + 1,
+                            depth=next_depth,
+                            root_section_key=next_root_key,
                         )
                     )
                 else:
@@ -692,6 +704,13 @@ def _scan_containers_bfs(
                 continue
 
             unrecognized_hrefs.append(href)
+
+        if item.depth >= 2 and merged_lessons_count > 0:
+            root_title = child_sections_map[target_section_key].title
+            merge_msg = f'Уроки "{page_title}" добавлены в раздел "{root_title}"'
+            logger.info(merge_msg)
+            if log_cb:
+                log_cb(merge_msg)
 
         _warn_if_cards_without_containers(
             soup=soup,
@@ -721,6 +740,11 @@ def _scan_containers_bfs(
         sec = child_sections_map[child_key]
         if sec.lessons:
             ordered_sections.append(sec)
+        else:
+            warn_msg = f'Раздел "{sec.title}" не содержит уроков и пропущен.'
+            logger.warning(warn_msg)
+            if log_cb:
+                log_cb(warn_msg)
 
     for idx, sec in enumerate(ordered_sections, start=1):
         sec.order = idx
