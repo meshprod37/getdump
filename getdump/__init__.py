@@ -2,7 +2,7 @@
 
 import re
 
-__version__ = "0.9.17b0"
+__version__ = "0.9.18b0"
 
 _BETA_SUFFIX_RE = re.compile(r"b(\d+)$")
 
