@@ -10,7 +10,6 @@ from getdump.crawler.course_parser import (
     extract_lesson_id,
     is_container_url,
     is_lesson_url,
-    normalize_lesson_url_for_ytdlp,
     scan_course,
 )
 from getdump.crawler.lesson_fetcher import fetch_lesson_page
@@ -271,40 +270,6 @@ def test_fetch_lesson_page_redirect_to_login():
     )
     content = fetch_lesson_page(client, lesson)
     assert content is None
-
-
-def test_normalize_lesson_url_for_ytdlp():
-    # Path form with and without domain / /pl prefix
-    assert (
-        normalize_lesson_url_for_ytdlp(
-            "https://school.getcourse.ru/teach/control/lesson/view/id/103",
-            "school.getcourse.ru",
-        )
-        == "https://school.getcourse.ru/teach/control/lesson/view?id=103"
-    )
-    assert (
-        normalize_lesson_url_for_ytdlp(
-            "/pl/teach/control/lesson/view/id/104",
-            "https://School.GetCourse.ru/",
-        )
-        == "https://school.getcourse.ru/teach/control/lesson/view?id=104"
-    )
-
-    # Query form with and without domain, scheme normalized to https
-    assert (
-        normalize_lesson_url_for_ytdlp(
-            "http://SCHOOL.getcourse.ru/teach/control/lesson/view?id=101",
-            "school.getcourse.ru",
-        )
-        == "https://school.getcourse.ru/teach/control/lesson/view?id=101"
-    )
-    assert (
-        normalize_lesson_url_for_ytdlp(
-            "/teach/control/lesson/view?id=102&mode=view",
-            "school.getcourse.ru",
-        )
-        == "https://school.getcourse.ru/teach/control/lesson/view?id=102&mode=view"
-    )
 
 
 def test_container_url_helpers():

@@ -350,8 +350,28 @@ def test_download_filters_unselected_lessons(tmp_path: Path):
     assert (course_dir / "02_Раздел 2" / "01_Урок 3" / "урок.md").exists()
 
 
-def test_run_media_download_workflow(tmp_path: Path):
+def test_run_media_download_workflow(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("getdump.downloader.orchestrator.REQUEST_DELAY_SEC", 0.0)
+
     def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "training" in request.url.path:
+            return httpx.Response(200, text=HTML_COURSE_PAGE)
+        if "id=101" in url_str:
+            return httpx.Response(
+                200,
+                text="<html><body><iframe src='https://player02.getcourse.ru/embed/101'></iframe></body></html>",
+            )
+        if "id=102" in url_str:
+            return httpx.Response(
+                200,
+                text="<html><body><iframe src='https://player02.getcourse.ru/embed/102'></iframe></body></html>",
+            )
+        if "id/103" in url_str or "id=103" in url_str:
+            return httpx.Response(
+                200,
+                text="<html><body><iframe src='https://player02.getcourse.ru/embed/103'></iframe></body></html>",
+            )
         return httpx.Response(200, text=HTML_COURSE_PAGE)
 
     transport = httpx.MockTransport(handler)
@@ -375,14 +395,14 @@ def test_run_media_download_workflow(tmp_path: Path):
             progress_cb=None,
         ) -> MediaResult:
             media_dir.mkdir(parents=True, exist_ok=True)
-            if "id=101" in lesson_url:
+            if "/101" in lesson_url:
                 # Lesson 1: Successfully downloads new file
                 file1 = media_dir / "video1.mp4"
                 file1.write_bytes(b"data1")
                 if progress_cb:
                     progress_cb({"filename": str(file1)})
                 return MediaResult(ok=True, files=[file1], skipped=False)
-            elif "id=102" in lesson_url:
+            elif "/102" in lesson_url:
                 # Lesson 2: Already downloaded file (skipped)
                 file2 = media_dir / "video2.mp4"
                 file2.write_bytes(b"data2")
@@ -637,16 +657,18 @@ def test_run_media_download_direct_audio_and_html_skip(tmp_path: Path, monkeypat
     media_dir = tmp_path / "Тестовый Курс" / "01_Раздел 1" / "01_Урок 1" / "media"
     mp3_files = list(media_dir.glob("*.mp3"))
     assert len(mp3_files) == 1
-    assert mp3_files[0].name == "1F_48_CL_voice.mp3"
+    assert mp3_files[0].name == "01_Урок 1.mp3"
     assert mp3_files[0].read_bytes() == b"ID3-fake-mp3-bytes"
     assert not (media_dir / "Битое аудио.mp3").exists()
     assert not any(f.suffix == ".html" for f in media_dir.iterdir())
 
-    assert ytdl_urls == ["https://school.getcourse.ru/teach/control/lesson/view?id=101"]
+    assert ytdl_urls == []
     joined_logs = "\n".join(log_lines)
     assert "прямых аудио найдено: 2" in joined_logs
+    assert "встроенное видео не найдено" in joined_logs
+    assert "/pl/files/voice_track.wav" in joined_logs
+    assert str(mp3_files[0]) in joined_logs
     assert "text/html" in joined_logs
-    assert "No embedded video on page" in joined_logs
 
     # Re-run must skip without re-downloading
     ytdl_urls.clear()
@@ -664,7 +686,7 @@ def test_run_media_download_direct_audio_and_html_skip(tmp_path: Path, monkeypat
     assert ytdl_urls == []
 
 
-def test_run_media_download_audio_and_video_normalized_url_and_ytdlp_error(
+def test_run_media_download_audio_and_embed_video_and_ytdlp_error(
     tmp_path: Path, monkeypatch
 ):
     monkeypatch.setattr("getdump.downloader.orchestrator.REQUEST_DELAY_SEC", 0.0)
@@ -678,7 +700,10 @@ def test_run_media_download_audio_and_video_normalized_url_and_ytdlp_error(
     """
     html_video_lesson = """<!DOCTYPE html>
     <html><body>
-      <div class="lesson-content"><p>Видеоурок</p></div>
+      <div class="lesson-content">
+        <p>Видеоурок</p>
+        <iframe src="https://player.kinescope.io/embed/103"></iframe>
+      </div>
     </body></html>
     """
 
@@ -720,10 +745,6 @@ def test_run_media_download_audio_and_video_normalized_url_and_ytdlp_error(
 
         def download(self, urls: list[str]) -> int:
             captured_urls.extend(urls)
-            url = urls[0]
-            if "id=101" in url:
-                return 0
-            # Lesson 3 had path-form URL in course, must be normalized to ?id=103
             outtmpl = Path(self.opts["outtmpl"]).parent
             video = outtmpl / "lesson3.mp4"
             video.write_bytes(b"mp4-video-data")
@@ -744,12 +765,10 @@ def test_run_media_download_audio_and_video_normalized_url_and_ytdlp_error(
     assert report.audio_files_written == 1
     assert report.total_downloaded == 2
     assert report.total_errors == 0
-    assert captured_urls == [
-        "https://school.getcourse.ru/teach/control/lesson/view?id=101",
-        "https://school.getcourse.ru/teach/control/lesson/view?id=103",
-    ]
+    assert captured_urls == ["https://player.kinescope.io/embed/103"]
+    assert "встроенное видео не найдено" in "\n".join(log_lines)
 
-    # Now verify yt-dlp errors are surfaced in MediaReport.errors and log
+    # Now verify yt-dlp errors on embed URL are surfaced in MediaReport.errors and log
     class FailingYtdl:
         def __init__(self, opts: dict) -> None:
             self.logger = opts.get("logger")
@@ -781,7 +800,11 @@ def test_run_media_download_passes_client_cookiejar_or_falls_back_to_cookiefile(
 ):
     monkeypatch.setattr("getdump.downloader.orchestrator.REQUEST_DELAY_SEC", 0.0)
 
-    html_lesson = "<html><body><div class='lesson-content'><p>Видео</p></div></body></html>"
+    html_lesson = (
+        "<html><body><div class='lesson-content'>"
+        "<iframe src='https://player02.getcourse.ru/embed/555'></iframe>"
+        "</div></body></html>"
+    )
 
     def handler(request: httpx.Request) -> httpx.Response:
         if "training" in request.url.path:
@@ -863,17 +886,25 @@ def test_run_media_download_passes_client_cookiejar_or_falls_back_to_cookiefile(
     assert file_opts["cookiefile"] == str(cookie_file)
 
 
-def test_run_media_download_zero_audio_and_ytdlp_error_emits_debug_hint_and_debug_html(
+def test_run_media_download_empty_lesson_info_and_debug_html_with_embed_login_error(
     tmp_path: Path, monkeypatch
 ):
     monkeypatch.setattr("getdump.downloader.orchestrator.REQUEST_DELAY_SEC", 0.0)
 
-    raw_lesson_html = "<!DOCTYPE html><html><body><div class='lesson-content'><p>Пусто</p></div></body></html>"
+    raw_empty_html = "<!DOCTYPE html><html><body><div class='lesson-content'><p>Пусто</p></div></body></html>"
+    raw_embed_html = (
+        "<!DOCTYPE html><html><body><div class='lesson-content'>"
+        "<iframe src='https://player02.getcourse.ru/embed/103'></iframe>"
+        "</div></body></html>"
+    )
 
     def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
         if "training" in request.url.path:
             return httpx.Response(200, text=HTML_COURSE_PAGE)
-        return httpx.Response(200, text=raw_lesson_html)
+        if "id=101" in url_str:
+            return httpx.Response(200, text=raw_empty_html)
+        return httpx.Response(200, text=raw_embed_html)
 
     client = httpx.Client(
         base_url="https://school.energybreathing.ru",
@@ -886,56 +917,191 @@ def test_run_media_download_zero_audio_and_ytdlp_error_emits_debug_hint_and_debu
         probe_count=0,
     )
 
+    ytdl_called_urls: list[str] = []
+
     class LoginFailYtdl:
         def __init__(self, opts: dict) -> None:
             self.logger = opts["logger"]
 
         def download(self, urls: list[str]) -> int:
+            ytdl_called_urls.extend(urls)
             self.logger.error(
                 "Unsupported URL: https://school.energybreathing.ru/cms/system/login?required=true"
             )
             return 1
 
-    # Without GETDUMP_DEBUG_HTML: _debug must NOT be created
+    # 1. Empty lesson (0 audio, 0 embeds) -> info "медиа не найдено", 0 errors, yt-dlp not called
     monkeypatch.delenv("GETDUMP_DEBUG_HTML", raising=False)
-    out_no_debug = tmp_path / "no_debug"
-    logs_no_debug: list[str] = []
-    report = run_media_download(
+    out_empty = tmp_path / "empty_lesson"
+    logs_empty: list[str] = []
+    empty_report = run_media_download(
         client=client,
         course=course,
         selected_lesson_ids=["101"],
-        output_root=out_no_debug,
-        downloader=MediaDownloader(ytdl_cls=LoginFailYtdl, log_cb=logs_no_debug.append),
-        log_cb=logs_no_debug.append,
+        output_root=out_empty,
+        downloader=MediaDownloader(ytdl_cls=LoginFailYtdl, log_cb=logs_empty.append),
+        log_cb=logs_empty.append,
     )
 
-    assert report.total_errors == 1
-    assert report.errors[0][1] == "медиа недоступно: сессия не принята (страница входа)"
-    joined_no_debug = "\n".join(logs_no_debug)
-    assert "прямых аудио найдено: 0" in joined_no_debug
-    assert "медиа не найдено: запустите с GETDUMP_DEBUG_HTML=1 и пришлите HTML урока" in joined_no_debug
-    assert not (out_no_debug / "_debug").exists()
+    assert empty_report.total_errors == 0
+    assert empty_report.total_downloaded == 0
+    assert ytdl_called_urls == []
+    joined_empty = "\n".join(logs_empty)
+    assert "прямых аудио найдено: 0" in joined_empty
+    assert "встроенное видео не найдено" in joined_empty
+    assert "медиа не найдено" in joined_empty
+    assert not (out_empty / "_debug").exists()
 
-    # With GETDUMP_DEBUG_HTML=1: raw HTML saved to <output>/_debug/lesson-<id>.html, logged, excluded from manifest
+    # 2. Lesson with embed + yt-dlp login failure + GETDUMP_DEBUG_HTML=1
     monkeypatch.setenv("GETDUMP_DEBUG_HTML", "1")
     out_debug = tmp_path / "with_debug"
     logs_debug: list[str] = []
     debug_report = run_media_download(
         client=client,
         course=course,
-        selected_lesson_ids=["101"],
+        selected_lesson_ids=["103"],
         output_root=out_debug,
         downloader=MediaDownloader(ytdl_cls=LoginFailYtdl, log_cb=logs_debug.append),
         log_cb=logs_debug.append,
     )
 
-    debug_file = out_debug / "_debug" / "lesson-101.html"
+    assert ytdl_called_urls == ["https://player02.getcourse.ru/embed/103"]
+    assert debug_report.total_errors == 1
+    assert debug_report.errors[0][1] == "медиа недоступно: сессия не принята (страница входа)"
+    debug_file = out_debug / "_debug" / "lesson-103.html"
     assert debug_file.is_file()
-    assert debug_file.read_text(encoding="utf-8") == raw_lesson_html
+    assert debug_file.read_text(encoding="utf-8") == raw_embed_html
     assert any(str(debug_file) in line for line in logs_debug)
     assert debug_report.manifest_path is not None
     manifest_text = debug_report.manifest_path.read_text(encoding="utf-8")
     assert "_debug" not in manifest_text
-    assert "lesson-101.html" not in manifest_text
+    assert "lesson-103.html" not in manifest_text
+
+
+def test_run_media_download_two_mp3_files_and_eight_lesson_section_criterion(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr("getdump.downloader.orchestrator.REQUEST_DELAY_SEC", 0.0)
+
+    lesson_titles = [
+        "Практика энергодыхания: осознание и активация корневой энергии",
+        "Две аудиозаписи",
+        "Вводный текст",
+        "Практика без медиа",
+        "Вторая аудиопрактика",
+        "Видео-урок с kinescope",
+        "Итоги недели",
+        "Заключительное аудио",
+    ]
+    course_links = "\n".join(
+        f'<a href="/teach/control/lesson/view?id={201 + i}">{title}</a>'
+        for i, title in enumerate(lesson_titles)
+    )
+    html_eight_course = f"""<!DOCTYPE html>
+    <html><head><title>Энергодыхание</title></head>
+    <body><h1>Энергодыхание</h1>{course_links}</body></html>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        url_str = str(request.url)
+        if "training" in path:
+            return httpx.Response(200, text=html_eight_course)
+        if "id=201" in url_str:
+            return httpx.Response(
+                200,
+                text='<audio src="https://cdn.example.com/58c8641a9f0b.mp3"></audio>',
+            )
+        if "id=202" in url_str:
+            return httpx.Response(
+                200,
+                text=(
+                    '<audio src="https://cdn.example.com/hash_a.mp3"></audio>'
+                    '<audio src="https://cdn.example.com/hash_b.mp3"></audio>'
+                ),
+            )
+        if "id=205" in url_str:
+            return httpx.Response(
+                200,
+                text='<div data-config=\'{"url":"https://cdn.example.com/hash_c.mp3"}\'></div>',
+            )
+        if "id=206" in url_str:
+            return httpx.Response(
+                200,
+                text='<iframe src="https://player.kinescope.io/embed/kin-206"></iframe>',
+            )
+        if "id=208" in url_str:
+            return httpx.Response(
+                200,
+                text='<audio src="https://cdn.example.com/hash_d.mp3"></audio>',
+            )
+        if path.endswith(".mp3"):
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "audio/mpeg"},
+                content=f"mp3:{path}".encode(),
+            )
+        return httpx.Response(200, text="<html><body><p>Текстовый урок</p></body></html>")
+
+    client = httpx.Client(
+        base_url="https://school.energybreathing.ru",
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+    course = scan_course(
+        client,
+        "https://school.energybreathing.ru/teach/control/training/view/id/8",
+        probe_count=0,
+    )
+
+    ytdl_urls: list[str] = []
+
+    class EmbedYtdl:
+        def __init__(self, opts: dict) -> None:
+            self.opts = opts
+
+        def download(self, urls: list[str]) -> int:
+            ytdl_urls.extend(urls)
+            out_dir = Path(self.opts["outtmpl"]).parent
+            (out_dir / "Видео Kinescope.mp4").write_bytes(b"video-206")
+            return 0
+
+    logs: list[str] = []
+    report = run_media_download(
+        client=client,
+        course=course,
+        selected_lesson_ids=[str(201 + i) for i in range(8)],
+        output_root=tmp_path,
+        downloader=MediaDownloader(ytdl_cls=EmbedYtdl, log_cb=logs.append),
+        log_cb=logs.append,
+    )
+
+    assert report.total_errors == 0
+    assert report.audio_files_written == 5
+    assert report.total_downloaded == 6
+    assert ytdl_urls == ["https://player.kinescope.io/embed/kin-206"]
+
+    course_dir = tmp_path / "Энергодыхание" / "01_Энергодыхание"
+    les1_mp3 = (
+        course_dir
+        / "01_Практика энергодыхания_ осознание и активация корневой энергии"
+        / "media"
+        / "01_Практика энергодыхания_ осознание и активация корневой энергии.mp3"
+    )
+    assert les1_mp3.is_file()
+
+    les2_dir = course_dir / "02_Две аудиозаписи" / "media"
+    assert (les2_dir / "02_Две аудиозаписи.mp3").is_file()
+    assert (les2_dir / "02_Две аудиозаписи_2.mp3").is_file()
+
+    assert (course_dir / "05_Вторая аудиопрактика" / "media" / "05_Вторая аудиопрактика.mp3").is_file()
+    assert (course_dir / "06_Видео-урок с kinescope" / "media" / "Видео Kinescope.mp4").is_file()
+    assert (course_dir / "08_Заключительное аудио" / "media" / "08_Заключительное аудио.mp3").is_file()
+
+    joined_logs = "\n".join(logs)
+    assert "58c8641a9f0b.mp3" in joined_logs
+    assert str(les1_mp3) in joined_logs
+    assert "встроенное видео не найдено" in joined_logs
+    assert "медиа не найдено" in joined_logs
 
 

@@ -1,6 +1,6 @@
 """Unit tests for direct audio/media URL extraction from lesson HTML."""
 
-from getdump.extractors.media_finder import MediaItem, extract_media_urls
+from getdump.extractors.media_finder import MediaItem, extract_embed_urls, extract_media_urls
 
 
 def test_extract_audio_src_and_source_tags():
@@ -163,3 +163,29 @@ def test_deduplicates_across_attributes_js_and_nav_without_dropping_nav():
             title="Практика",
         ),
     ]
+
+
+def test_extract_embed_urls_filters_known_players_and_ignores_foreign_iframes():
+    html = """<!DOCTYPE html>
+<html>
+<body>
+  <iframe src="https://youtube.com/embed/abc123"></iframe>
+  <iframe src="https://ads.example.com/widget"></iframe>
+  <iframe src="https://PLAYER02.getcourse.ru/embed/101?autoplay=0"></iframe>
+  <iframe src="https://player.kinescope.io/embed/xyz789"></iframe>
+  <iframe src="https://cf-api-2.vhcdn.com/player/42"></iframe>
+  <iframe src="https://kinescope.pro/e/999"></iframe>
+  <iframe src="https://player.kinescope.io/embed/xyz789"></iframe>
+  <iframe src="javascript:void(0)"></iframe>
+  <iframe src=""></iframe>
+</body>
+</html>
+"""
+    assert extract_embed_urls(html) == [
+        "https://PLAYER02.getcourse.ru/embed/101?autoplay=0",
+        "https://player.kinescope.io/embed/xyz789",
+        "https://cf-api-2.vhcdn.com/player/42",
+        "https://kinescope.pro/e/999",
+    ]
+    assert extract_embed_urls("") == []
+    assert extract_embed_urls("<div>No iframes</div>") == []

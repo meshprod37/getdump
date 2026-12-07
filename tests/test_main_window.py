@@ -21,7 +21,6 @@ def test_format_version():
 
 def test_format_window_title_uses_package_version(monkeypatch):
     assert format_window_title() == f"GetDump v{format_version(getdump.__version__)}"
-    assert format_window_title() == "GetDump v0.9.13beta"
 
     monkeypatch.setattr(getdump, "__version__", "9.9.9b2")
     assert format_window_title() == "GetDump v9.9.9beta2"
@@ -46,10 +45,11 @@ def test_main_window_init_sets_title_from_package_version(monkeypatch):
     monkeypatch.setattr(MainWindow, "_init_log_panel", lambda self: None)
     monkeypatch.setattr(main_window, "install_editing_shortcuts", lambda win: None)
 
+    expected_initial = f"GetDump v{format_version(getdump.__version__)}"
     MainWindow()
-    monkeypatch.setattr(getdump, "__version__", "0.9.14b3")
+    monkeypatch.setattr(getdump, "__version__", "0.9.15b3")
     MainWindow()
-    assert recorded_titles == ["GetDump v0.9.13beta", "GetDump v0.9.14beta3"]
+    assert recorded_titles == [expected_initial, "GetDump v0.9.15beta3"]
 
 
 def test_package_version_matches_pyproject_and_no_hardcoded_gui_version():

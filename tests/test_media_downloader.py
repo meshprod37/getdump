@@ -367,3 +367,35 @@ def test_media_downloader_classifies_login_url_in_info_log_with_generic_error(tm
 
     assert result.ok is False
     assert result.error == "медиа недоступно: сессия не принята (страница входа)"
+
+
+def test_media_downloader_empty_player_title_falls_back_to_lesson_dir_name(tmp_path: Path) -> None:
+    lesson_dir = tmp_path / "01_Урок медитации"
+    media_dir = lesson_dir / "media"
+
+    class EmptyTitleYtdl:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = opts
+
+        def download(self, urls: list[str]) -> int:
+            for hook in self.opts.get("progress_hooks", []):
+                hook(
+                    {
+                        "status": "finished",
+                        "filename": str(media_dir / "NA.mp4"),
+                        "info_dict": {"title": ""},
+                    }
+                )
+            (media_dir / "NA.mp4").write_bytes(b"video-bytes")
+            return 0
+
+    downloader = MediaDownloader(ytdl_cls=EmptyTitleYtdl)
+    result = downloader.download_lesson_media(
+        lesson_url="https://player.kinescope.io/embed/123",
+        media_dir=media_dir,
+    )
+
+    assert result.ok is True
+    assert result.files == [media_dir / "01_Урок медитации.mp4"]
+    assert (media_dir / "01_Урок медитации.mp4").read_bytes() == b"video-bytes"
+    assert not (media_dir / "NA.mp4").exists()
