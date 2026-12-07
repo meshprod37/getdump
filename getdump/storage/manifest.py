@@ -80,7 +80,7 @@ def write_manifest(
             if lesson_dir.is_dir():
                 for root, _, filenames in os.walk(lesson_dir):
                     for fname in filenames:
-                        if fname.startswith((".", "tmp")):
+                        if fname.startswith((".", "tmp")) or fname == "index.md":
                             continue
                         full_path = Path(root) / fname
                         rel_path = full_path.relative_to(lesson_dir).as_posix()
@@ -131,3 +131,87 @@ def write_manifest(
     write_text_file(manifest_path, manifest_content)
     logger.info("Successfully generated course manifest at: %s", manifest_path)
     return manifest_path
+
+
+def write_section_indexes(course: Course, output_root: Path | str) -> list[Path]:
+    """Generate/overwrite index.md in every section folder that exists on disk."""
+    output_path = Path(output_root)
+    plan = plan_course_dirs(course, output_path)
+    course_dir: Path = plan.get("course_path", output_path / sanitize_name(course.title))
+    section_paths: dict[str, Path] = plan.get("section_paths", {})
+    lesson_paths: dict[str, Path] = plan.get("lesson_paths", {})
+
+    written_paths: list[Path] = []
+
+    for section in sorted(course.sections, key=lambda s: s.order):
+        sec_name = format_numbered_name(section.order, section.title)
+        section_dir = section_paths.get(section.id)
+        if not section_dir:
+            section_dir = course_dir / sanitize_name(sec_name)
+        if not section_dir.is_dir():
+            continue
+
+        lines: list[str] = [f"# {section.title}", ""]
+        has_entries = False
+
+        for lesson in sorted(section.lessons, key=lambda les: les.order):
+            les_name = format_numbered_name(lesson.order, lesson.title)
+            lesson_dir = lesson_paths.get(lesson.id)
+            if not lesson_dir:
+                lesson_dir = section_dir / sanitize_name(les_name)
+            if not lesson_dir.is_dir():
+                continue
+
+            has_lesson_md = False
+            has_polls_md = False
+            has_tests_md = False
+            media_count = 0
+            files_count = 0
+
+            for root, _, filenames in os.walk(lesson_dir):
+                for fname in filenames:
+                    if fname.startswith((".", "tmp")) or fname == "index.md":
+                        continue
+                    rel_path = (Path(root) / fname).relative_to(lesson_dir).as_posix()
+                    if fname == DEFAULT_LESSON_FILENAME:
+                        has_lesson_md = True
+                    elif fname == DEFAULT_POLLS_FILENAME:
+                        has_polls_md = True
+                    elif fname == DEFAULT_TESTS_FILENAME:
+                        has_tests_md = True
+                    elif rel_path.startswith("media/"):
+                        media_count += 1
+                    elif rel_path.startswith("files/"):
+                        files_count += 1
+
+            lesson_rel = lesson_dir.relative_to(section_dir).as_posix()
+            if has_lesson_md:
+                entry = f"- [{lesson_rel}]({lesson_rel}/{DEFAULT_LESSON_FILENAME})"
+            else:
+                entry = f"- {lesson_rel}"
+
+            extras: list[str] = []
+            if media_count > 0:
+                extras.append(f"media ({media_count} файлов)")
+            if files_count > 0:
+                extras.append(f"files ({files_count} файлов)")
+            if has_polls_md:
+                extras.append(DEFAULT_POLLS_FILENAME)
+            if has_tests_md:
+                extras.append(DEFAULT_TESTS_FILENAME)
+
+            if extras:
+                entry = f"{entry} — {', '.join(extras)}"
+
+            lines.append(entry)
+            has_entries = True
+
+        if not has_entries:
+            lines.append("- (нет файлов)")
+
+        content = "\n".join(lines).rstrip() + "\n"
+        index_path = write_text_file(section_dir / "index.md", content)
+        written_paths.append(index_path)
+        logger.info("Successfully generated section index at: %s", index_path)
+
+    return written_paths

@@ -203,7 +203,25 @@ class MediaDownloader:
                 except Exception:
                     pass
 
+        def _postprocessor_hook(d: dict[str, Any]) -> None:
+            if d.get("status") != "finished":
+                return
+            info_dict = d.get("info_dict")
+            filepath = info_dict.get("filepath") if isinstance(info_dict, dict) else None
+            if filepath and progress_cb:
+                try:
+                    progress_cb(
+                        {
+                            "status": "finished",
+                            "filename": str(filepath),
+                            "info_dict": info_dict,
+                        }
+                    )
+                except Exception:
+                    pass
+
         ydl_opts["progress_hooks"] = [_hook]
+        ydl_opts["postprocessor_hooks"] = [_postprocessor_hook]
 
         # 4. Resolve YoutubeDL class
         ytdl_cls = self._ytdl_cls
@@ -285,6 +303,11 @@ class MediaDownloader:
                     final_files.append(target_path)
                 else:
                     final_files.append(file_path)
+            for final_file in final_files:
+                msg = f"[yt-dlp] Итоговый файл: {final_file.name}"
+                logger.info(msg)
+                if self._log_cb:
+                    self._log_cb(msg)
             return MediaResult(ok=True, files=final_files, skipped=False, error=None)
 
         if retcode != 0 or yt_logger.errors:

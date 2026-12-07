@@ -36,7 +36,7 @@ from getdump.extractors.quiz_extractor import (
 )
 from getdump.extractors.text_extractor import extract_content_blocks
 from getdump.storage.layout import plan_course_dirs
-from getdump.storage.manifest import write_manifest
+from getdump.storage.manifest import write_manifest, write_section_indexes
 
 logger = logging.getLogger(__name__)
 
@@ -394,6 +394,13 @@ def run_text_download(
         report.manifest_path = manifest_path
     except Exception as exc:
         logger.exception("Failed to write course manifest after text download: %s", exc)
+
+    try:
+        index_paths = write_section_indexes(course, output_path)
+        for index_path in index_paths:
+            logger.info("Section index written: %s", index_path)
+    except Exception as exc:
+        logger.exception("Failed to write section indexes after text download: %s", exc)
 
     return report
 
@@ -769,6 +776,13 @@ def run_media_download(
         report.manifest_path = manifest_path
     except Exception as exc:
         logger.exception("Failed to write course manifest after media download: %s", exc)
+
+    try:
+        index_paths = write_section_indexes(course, output_path)
+        for index_path in index_paths:
+            emit_log(logging.INFO, f"Индекс раздела: {index_path}")
+    except Exception as exc:
+        logger.exception("Failed to write section indexes after media download: %s", exc)
 
     return report
 
