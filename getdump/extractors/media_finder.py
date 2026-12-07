@@ -1,6 +1,8 @@
 """Extractor for direct audio/media URLs embedded in lesson HTML."""
 
+import html
 import logging
+import re
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,6 +72,40 @@ def _attr_str(tag: Tag, attr: str) -> str:
     return str(val).strip()
 
 
+def _build_audio_url_regex(valid_exts: set[str]) -> re.Pattern[str] | None:
+    """Build a regex matching direct http(s) audio URLs with extensions from *valid_exts*."""
+    if not valid_exts:
+        return None
+    exts_pattern = "|".join(re.escape(ext) for ext in sorted(valid_exts))
+    return re.compile(
+        r"""https?://[^\s"'<>\\?#]+?\.(?:"""
+        + exts_pattern
+        + r""")(?:\?[^\s"'<>\\,;\]\)}#]+)?(?=$|[\s"'<>\\,;\]\)}?#])""",
+        re.IGNORECASE,
+    )
+
+
+def _build_embedded_path_regex(valid_exts: set[str]) -> re.Pattern[str] | None:
+    """Build a regex matching quoted relative /path/file.ext audio references in JSON/config attrs."""
+    if not valid_exts:
+        return None
+    exts_pattern = "|".join(re.escape(ext) for ext in sorted(valid_exts))
+    return re.compile(
+        rf"""["'](/[^\s"'<>\\?#]+?\.(?:{exts_pattern})(?:\?[^\s"'<>\\#]+)?)["']""",
+        re.IGNORECASE,
+    )
+
+
+def _url_basename_title(url: str) -> str:
+    """Derive fallback title from URL path basename."""
+    try:
+        url_path = urllib.parse.urlparse(url).path
+    except Exception:
+        url_path = url
+    basename = Path(urllib.parse.unquote(url_path)).name
+    return basename or "audio"
+
+
 def _extract_media_title(tag: Tag, url: str) -> str:
     """Extract a human-readable title from tag/parent attributes or URL basename."""
     candidates: list[Tag] = [tag]
@@ -89,15 +125,15 @@ def _extract_media_title(tag: Tag, url: str) -> str:
         if link_text:
             return link_text
 
-    try:
-        url_path = urllib.parse.urlparse(url).path
-    except Exception:
-        url_path = url
-    basename = Path(urllib.parse.unquote(url_path)).name
-    return basename or "audio"
+    return _url_basename_title(url)
 
 
-def _iter_tag_audio_urls(tag: Tag, valid_exts: set[str]) -> list[str]:
+def _iter_tag_audio_urls(
+    tag: Tag,
+    valid_exts: set[str],
+    url_regex: re.Pattern[str] | None = None,
+    embedded_path_regex: re.Pattern[str] | None = None,
+) -> list[str]:
     """Return candidate direct audio URLs attached to *tag* in priority order."""
     urls: list[str] = []
 
@@ -138,6 +174,16 @@ def _iter_tag_audio_urls(tag: Tag, valid_exts: set[str]) -> list[str]:
             attr in _EXPLICIT_AUDIO_DATA_ATTRS and _looks_like_url_or_path(val)
         ):
             urls.append(val)
+        elif val.lstrip().startswith(("{", "[")):
+            normalized_val = val.replace(r"\/", "/")
+            if url_regex is not None:
+                for match in url_regex.finditer(normalized_val):
+                    urls.append(match.group(0))
+            if embedded_path_regex is not None:
+                for match in embedded_path_regex.finditer(normalized_val):
+                    candidate = match.group(1)
+                    if not _is_ignored_url(candidate) and not is_lesson_link(candidate):
+                        urls.append(candidate)
 
     return urls
 
@@ -146,9 +192,11 @@ def extract_media_urls(lesson_html: str) -> list[MediaItem]:
     """Extract direct downloadable audio/media URLs from lesson HTML in DOM order.
 
     Inspects ``<audio>``, ``<audio><source>``, ``data-*`` attributes, and ``<a href>``
-    links matching :data:`MEDIA_AUDIO_EXTENSIONS` / :data:`MEDIA_AUDIO_SELECTORS`.
+    links across the entire DOM tree (including hidden tabs and navigation), then runs
+    a fallback regex scan of the raw HTML for ``https?://`` audio links in quotes,
+    attributes, and JS configs matching :data:`MEDIA_AUDIO_EXTENSIONS`.
     Filters out service links (``javascript:``, ``#``, ``mailto:``) and deduplicates
-    identical URLs while preserving first-seen DOM order.
+    identical URLs while preserving first-seen order.
     """
     if not lesson_html or not lesson_html.strip():
         return []
@@ -158,7 +206,9 @@ def extract_media_urls(lesson_html: str) -> list[MediaItem]:
     except Exception:
         soup = BeautifulSoup(lesson_html, "html.parser")
 
-    valid_exts = {ext.lower().lstrip(".") for ext in MEDIA_AUDIO_EXTENSIONS}
+    valid_exts = {ext.lower().lstrip(".") for ext in MEDIA_AUDIO_EXTENSIONS if ext.strip()}
+    url_regex = _build_audio_url_regex(valid_exts)
+    embedded_path_regex = _build_embedded_path_regex(valid_exts)
     seen_urls: set[str] = set()
     items: list[MediaItem] = []
 
@@ -173,11 +223,26 @@ def extract_media_urls(lesson_html: str) -> list[MediaItem]:
         if id(tag) not in selector_tags and not has_data_attr:
             continue
 
-        for url in _iter_tag_audio_urls(tag, valid_exts):
+        for url in _iter_tag_audio_urls(
+            tag,
+            valid_exts,
+            url_regex=url_regex,
+            embedded_path_regex=embedded_path_regex,
+        ):
             if url in seen_urls:
                 continue
             seen_urls.add(url)
             title = _extract_media_title(tag, url)
             items.append(MediaItem(kind="audio", url=url, title=title))
+
+    # Fallback strategy: regex scan of raw HTML (attributes, quotes, inline JS configs)
+    if url_regex is not None:
+        raw_for_scan = html.unescape(lesson_html).replace(r"\/", "/")
+        for match in url_regex.finditer(raw_for_scan):
+            url = match.group(0)
+            if not url or _is_ignored_url(url) or is_lesson_link(url) or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            items.append(MediaItem(kind="audio", url=url, title=_url_basename_title(url)))
 
     return items
