@@ -521,7 +521,9 @@ def test_scan_deduplicates_shared_module_across_pages(monkeypatch):
     )
 
     assert fetch_counts.get("/teach/control/training/view/id/30") == 1
-    assert [sec.title for sec in course.sections] == ["Модуль А", "Модуль Б", "Общий модуль"]
+    assert [sec.title for sec in course.sections] == ["Модуль А", "Модуль Б"]
+    assert [les.id for les in course.sections[0].lessons] == ["101", "301"]
+    assert [les.id for les in course.sections[1].lessons] == ["201"]
 
 
 def test_scan_avoids_cycle_when_module_links_back_to_entry(monkeypatch):
@@ -730,3 +732,128 @@ def test_card_title_strips_start_datetime_metadata(monkeypatch):
         "Зажигание внутреннего огня",
         "Вечерняя практика",
     ]
+
+
+def test_scan_merges_nested_containers_into_level1_sections_like_real_library(monkeypatch):
+    monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
+
+    pages = {
+        "/teach/control/stream/view/id/1": """<!DOCTYPE html><html><body>
+            <h1>Библиотека</h1>
+            <a href="/teach/control/training/view/id/10">ИЮЛЬ 2026: МАНИПУРА</a>
+            <a href="/teach/control/training/view/id/20">АВГУСТ 2026: АНАХАТА</a>
+            <a href="/teach/control/lesson/view?id=901">Книга: Хроники</a>
+        </body></html>""",
+        "/teach/control/training/view/id/10": """<!DOCTYPE html><html><body>
+            <h1>ИЮЛЬ 2026: МАНИПУРА</h1>
+            <a href="/teach/control/lesson/view?id=101">Расписание июля</a>
+            <a href="/teach/control/stream/view/id/100">Практики июля</a>
+        </body></html>""",
+        "/teach/control/stream/view/id/100": """<!DOCTYPE html><html><body>
+            <h1>Практики июля</h1>
+            <a href="/teach/control/lesson/view?id=102">Практика 01</a>
+            <a href="/teach/control/lesson/view?id=103">Практика 02</a>
+        </body></html>""",
+        "/teach/control/training/view/id/20": """<!DOCTYPE html><html><body>
+            <h1>АВГУСТ 2026: АНАХАТА</h1>
+            <a href="/teach/control/lesson/view?id=201">Урок 1</a>
+            <a href="/teach/control/lesson/view?id=202">Урок 2</a>
+        </body></html>""",
+    }
+
+    client = httpx.Client(
+        base_url="https://school.energybreathing.ru",
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, text=pages[req.url.path])),
+        follow_redirects=True,
+    )
+
+    logs: list[str] = []
+    course = scan_course(
+        client,
+        "https://school.energybreathing.ru/teach/control/stream/view/id/1",
+        probe_count=0,
+        log_cb=logs.append,
+    )
+
+    assert [sec.title for sec in course.sections] == [
+        "Библиотека",
+        "ИЮЛЬ 2026: МАНИПУРА",
+        "АВГУСТ 2026: АНАХАТА",
+    ]
+    assert [les.title for les in course.sections[0].lessons] == ["Книга: Хроники"]
+    assert [les.title for les in course.sections[1].lessons] == [
+        "Расписание июля",
+        "Практика 01",
+        "Практика 02",
+    ]
+    assert [les.order for les in course.sections[1].lessons] == [1, 2, 3]
+    assert [les.title for les in course.sections[2].lessons] == ["Урок 1", "Урок 2"]
+    assert [les.order for les in course.sections[2].lessons] == [1, 2]
+
+    joined_logs = "\n".join(logs)
+    assert 'Уроки "Практики июля" добавлены в раздел "ИЮЛЬ 2026: МАНИПУРА"' in joined_logs
+    assert "Сканирование страницы 1/" in joined_logs
+
+
+def test_scan_merges_depth3_into_level1_skips_empty_and_handles_cycles(monkeypatch, caplog):
+    monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
+
+    pages = {
+        "/teach/control/stream/view/id/1": """<html><body>
+            <h1>Корень</h1>
+            <a href="/teach/control/training/view/id/10">Модуль 1</a>
+            <a href="/teach/control/training/view/id/99">Пустой модуль</a>
+        </body></html>""",
+        "/teach/control/training/view/id/10": """<html><body>
+            <h1>Модуль 1</h1>
+            <a href="/teach/control/lesson/view?id=101">Прямой урок 1</a>
+            <a href="/teach/control/stream/view/id/20">Контейнер 2</a>
+            <a href="/teach/control/stream/view/id/1">Обратно в корень</a>
+        </body></html>""",
+        "/teach/control/stream/view/id/20": """<html><body>
+            <h1>Контейнер 2</h1>
+            <a href="/teach/control/lesson/view?id=201">Урок 2.1</a>
+            <a href="/teach/control/course/view/id/30">Контейнер 3</a>
+            <a href="/teach/control/training/view/id/10">Цикл в Модуль 1</a>
+        </body></html>""",
+        "/teach/control/course/view/id/30": """<html><body>
+            <h1>Контейнер 3</h1>
+            <a href="/teach/control/lesson/view?id=301">Урок 3.1</a>
+            <a href="/pl/teach/control/stream/view?id=20">Повтор Контейнера 2</a>
+        </body></html>""",
+        "/teach/control/training/view/id/99": """<html><body>
+            <h1>Пустой модуль</h1>
+            <p>Пока нет уроков</p>
+        </body></html>""",
+    }
+    fetch_counts: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        fetch_counts[request.url.path] = fetch_counts.get(request.url.path, 0) + 1
+        return httpx.Response(200, text=pages[request.url.path])
+
+    client = httpx.Client(
+        base_url="https://school.energybreathing.ru",
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+
+    logs: list[str] = []
+    with caplog.at_level(logging.WARNING, logger="getdump.crawler.course_parser"):
+        course = scan_course(
+            client,
+            "https://school.energybreathing.ru/teach/control/stream/view/id/1",
+            probe_count=0,
+            log_cb=logs.append,
+        )
+
+    assert all(count == 1 for count in fetch_counts.values())
+    assert [sec.title for sec in course.sections] == ["Модуль 1"]
+    assert [les.title for les in course.sections[0].lessons] == [
+        "Прямой урок 1",
+        "Урок 2.1",
+        "Урок 3.1",
+    ]
+    assert [les.order for les in course.sections[0].lessons] == [1, 2, 3]
+    assert any("Пустой модуль" in rec.message and rec.levelno == logging.WARNING for rec in caplog.records)
+    assert 'Уроки "Контейнер 3" добавлены в раздел "Модуль 1"' in "\n".join(logs)
