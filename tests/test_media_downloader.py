@@ -153,7 +153,9 @@ def test_media_downloader_invokes_ytdl_with_options(tmp_path: Path) -> None:
     assert captured_opts["format"] == "bestvideo*+bestaudio/best"
     assert captured_opts["merge_output_format"] == "mp4"
     assert captured_opts["cookiefile"] == str(cookie_file)
-    assert captured_opts["outtmpl"] == str(media_dir / "%(title)s.%(ext)s")
+    assert captured_opts["outtmpl"].startswith(str(media_dir))
+    assert "%(title)" in captured_opts["outtmpl"]
+    assert captured_opts["outtmpl"].endswith(".%(ext)s")
     assert len(progress_events) == 1
     assert progress_events[0]["filename"] == str(media_dir / "lecture.mp4")
 
@@ -436,3 +438,37 @@ def test_media_downloader_logs_final_filename_and_postprocessor_hook(tmp_path: P
     assert any(
         ev.get("filename") == str(media_dir / "Итоговая лекция.mp4") for ev in progress_events
     )
+
+
+def test_media_downloader_caps_outtmpl_title_and_fallback_for_deep_paths(tmp_path: Path) -> None:
+    from getdump.config import WINDOWS_MAX_PATH
+
+    deep_lesson = (
+        tmp_path
+        / ("01_Модуль_" + "x" * 20)
+        / ("02_Подраздел_" + "y" * 20)
+        / ("03_Урок_" + "z" * 25)
+    )
+    media_dir = deep_lesson / "media"
+
+    captured_opts: dict[str, Any] = {}
+
+    class EmptyTitleDeepYtdl:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            nonlocal captured_opts
+            captured_opts = opts
+
+        def download(self, urls: list[str]) -> int:
+            (media_dir / "NA.mp4").write_bytes(b"video")
+            return 0
+
+    downloader = MediaDownloader(ytdl_cls=EmptyTitleDeepYtdl)
+    result = downloader.download_lesson_media(
+        lesson_url="https://player.kinescope.io/embed/999",
+        media_dir=media_dir,
+    )
+
+    assert result.ok is True
+    assert len(result.files) == 1
+    assert len(str(result.files[0])) <= WINDOWS_MAX_PATH
+    assert "%(title)." in captured_opts["outtmpl"]

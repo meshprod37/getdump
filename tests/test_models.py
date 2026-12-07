@@ -91,3 +91,28 @@ def test_section_and_lesson_ordering():
     sorted_lessons = sorted(lessons, key=lambda x: x.order)
     assert [item.order for item in sorted_lessons] == [1, 2, 3]
     assert [item.title for item in sorted_lessons] == ["Урок 1", "Урок 2", "Урок 3"]
+
+
+def test_nested_sections_iteration_and_counts():
+    l1 = Lesson(id="l1", title="Урок 1", url="https://example.com/1", order=1)
+    l2 = Lesson(id="l2", title="Урок 2", url="https://example.com/2", order=1)
+    l3 = Lesson(id="l3", title="Урок 3", url="https://example.com/3", order=3)
+
+    sub_leaf = Section(id="sub2", title="Подраздел 2", order=1, lessons=[l2])
+    sub_mid = Section(id="sub1", title="Подраздел 1", order=2, subsections=[sub_leaf])
+    root_sec = Section(
+        id="root_sec",
+        title="Модуль",
+        order=1,
+        lessons=[l1, l3],
+        subsections=[sub_mid],
+    )
+    course = Course(id="c1", title="Курс", url="https://example.com", sections=[root_sec])
+
+    children = root_sec.iter_children()
+    assert [c.id for c in children] == ["l1", "sub1", "l3"]
+    assert [les.id for les in course.iter_lessons()] == ["l1", "l2", "l3"]
+    assert root_sec.count_lessons() == 3
+    assert root_sec.count_sections() == 3
+    assert course.count_lessons() == 3
+    assert course.count_sections() == 3

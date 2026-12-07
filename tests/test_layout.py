@@ -128,3 +128,127 @@ def test_plan_does_not_create_files_on_disk(tmp_path: Path):
     assert not plan["course_dir"].exists()
     assert not plan["section_paths"]["s1"].exists()
     assert not plan["lesson_paths"]["l1"].exists()
+
+
+def test_plan_nested_5_level_hierarchy_matches_site_order(tmp_path: Path):
+    l_book = Lesson(id="501", title="Хроники ясного света", url="https://example.com/501", order=1)
+    s_entry = Section(id="entry", title="Библиотека клуба", order=1, lessons=[l_book])
+
+    l_what = Lesson(id="1101", title="Что такое Муладхара", url="https://example.com/1101", order=1)
+    s_sub1 = Section(
+        id="11",
+        title="Муладхара: опора, безопасность и созидание",
+        order=1,
+        lessons=[l_what],
+    )
+
+    l_daily = Lesson(
+        id="12111",
+        title="Ежедневная практика. Возвращение жизненной силы",
+        url="https://example.com/12111",
+        order=1,
+    )
+    s_daily = Section(id="1211", title="Ежедневные практики мая", order=1, lessons=[l_daily])
+    l_weekly = Lesson(id="12121", title="Неделя 1", url="https://example.com/12121", order=1)
+    s_weekly = Section(id="1212", title="Еженедельные практики мая", order=2, lessons=[l_weekly])
+
+    s_eb = Section(
+        id="121",
+        title="Практики Энергодыхания",
+        order=1,
+        subsections=[s_daily, s_weekly],
+    )
+    l_music = Lesson(id="1221", title="Трек", url="https://example.com/1221", order=1)
+    s_music = Section(id="122", title="Музыка", order=2, lessons=[l_music])
+    l_bonus = Lesson(id="1231", title="Эфир", url="https://example.com/1231", order=1)
+    s_bonus = Section(id="123", title="Эфир и бонусная практика", order=3, lessons=[l_bonus])
+
+    s_practices = Section(
+        id="12",
+        title="Практики месяца",
+        order=2,
+        subsections=[s_eb, s_music, s_bonus],
+    )
+    s_may = Section(
+        id="10",
+        title="МАЙ 2026: МУЛАДХАРА",
+        order=2,
+        subsections=[s_sub1, s_practices],
+    )
+    course = Course(
+        id="1",
+        title="Библиотека клуба",
+        url="https://example.com/1",
+        sections=[s_entry, s_may],
+    )
+
+    plan = plan_course_dirs(course, Path("/out"))
+    base = Path("/out") / "Библиотека клуба"
+
+    assert plan["lesson_paths"]["501"] == base / "01_Библиотека клуба" / "01_Хроники ясного света"
+    assert (
+        plan["lesson_paths"]["1101"]
+        == base
+        / "02_МАЙ 2026_ МУЛАДХАРА"
+        / "01_Муладхара_ опора, безопасность и созидание"
+        / "01_Что такое Муладхара"
+    )
+    assert (
+        plan["lesson_paths"]["12111"]
+        == base
+        / "02_МАЙ 2026_ МУЛАДХАРА"
+        / "02_Практики месяца"
+        / "01_Практики Энергодыхания"
+        / "01_Ежедневные практики мая"
+        / "01_Ежедневная практика. Возвращение жизненной силы"
+    )
+    assert (
+        plan["section_paths"]["122"]
+        == base / "02_МАЙ 2026_ МУЛАДХАРА" / "02_Практики месяца" / "02_Музыка"
+    )
+
+
+def test_plan_enforces_windows_max_path_budget_and_preserves_short_segments():
+    long_lesson = Lesson(
+        id="l1",
+        title="Очень длинное название ежедневной практики дыхания и глубокого восстановления сил организма",
+        url="https://example.com/l1",
+        order=1,
+    )
+    short_lesson = Lesson(
+        id="l2",
+        title="Второй урок с таким же очень длинным названием ежедневной практики дыхания и восстановления",
+        url="https://example.com/l2",
+        order=1,
+    )
+    s_deep = Section(
+        id="s4",
+        title="Ежедневные практики месяца с очень длинным описанием и дополнительными словами",
+        order=1,
+        lessons=[long_lesson, short_lesson],
+    )
+    s3 = Section(
+        id="s3",
+        title="Практики Энергодыхания расширенный модуль",
+        order=1,
+        subsections=[s_deep],
+    )
+    s2 = Section(id="s2", title="Практики месяца", order=2, subsections=[s3])
+    s1 = Section(id="s1", title="МАЙ 2026", order=1, subsections=[s2])
+    course = Course(id="c1", title="Библиотека", url="https://example.com", sections=[s1])
+
+    root = Path("/C/Users/Administrator/Downloads")
+    plan = plan_course_dirs(course, root, max_path_length=259)
+
+    p1 = plan["lesson_paths"]["l1"]
+    p2 = plan["lesson_paths"]["l2"]
+    assert len(str(p1)) <= 259 - 64
+    assert len(str(p2)) <= 259 - 64
+    assert p1 != p2
+    # Short segments like course, s1 ("01_МАЙ 2026"), and s2 ("02_Практики месяца") remain intact
+    assert plan["course_dir"].name == "Библиотека"
+    assert plan["section_paths"]["s1"].name == "01_МАЙ 2026"
+    assert plan["section_paths"]["s2"].name == "02_Практики месяца"
+    # Numeric prefixes preserved on trimmed segments
+    assert p1.name.startswith("01_")
+    assert p2.name.startswith("01_")

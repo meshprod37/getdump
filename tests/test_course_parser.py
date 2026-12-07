@@ -522,8 +522,11 @@ def test_scan_deduplicates_shared_module_across_pages(monkeypatch):
 
     assert fetch_counts.get("/teach/control/training/view/id/30") == 1
     assert [sec.title for sec in course.sections] == ["Модуль А", "Модуль Б"]
-    assert [les.id for les in course.sections[0].lessons] == ["101", "301"]
+    assert [les.id for les in course.sections[0].lessons] == ["101"]
+    assert [sub.title for sub in course.sections[0].subsections] == ["Общий модуль"]
+    assert [les.id for les in course.sections[0].subsections[0].lessons] == ["301"]
     assert [les.id for les in course.sections[1].lessons] == ["201"]
+    assert course.sections[1].subsections == []
 
 
 def test_scan_avoids_cycle_when_module_links_back_to_entry(monkeypatch):
@@ -734,7 +737,7 @@ def test_card_title_strips_start_datetime_metadata(monkeypatch):
     ]
 
 
-def test_scan_merges_nested_containers_into_level1_sections_like_real_library(monkeypatch):
+def test_scan_preserves_nested_containers_hierarchy_like_real_library(monkeypatch):
     monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
 
     pages = {
@@ -781,21 +784,22 @@ def test_scan_merges_nested_containers_into_level1_sections_like_real_library(mo
         "АВГУСТ 2026: АНАХАТА",
     ]
     assert [les.title for les in course.sections[0].lessons] == ["Книга: Хроники"]
-    assert [les.title for les in course.sections[1].lessons] == [
-        "Расписание июля",
-        "Практика 01",
-        "Практика 02",
-    ]
-    assert [les.order for les in course.sections[1].lessons] == [1, 2, 3]
-    assert [les.title for les in course.sections[2].lessons] == ["Урок 1", "Урок 2"]
-    assert [les.order for les in course.sections[2].lessons] == [1, 2]
 
-    joined_logs = "\n".join(logs)
-    assert 'Уроки "Практики июля" добавлены в раздел "ИЮЛЬ 2026: МАНИПУРА"' in joined_logs
-    assert "Сканирование страницы 1/" in joined_logs
+    july = course.sections[1]
+    assert [les.title for les in july.lessons] == ["Расписание июля"]
+    assert [les.order for les in july.lessons] == [1]
+    assert [sub.title for sub in july.subsections] == ["Практики июля"]
+    assert [sub.order for sub in july.subsections] == [2]
+    assert [les.title for les in july.subsections[0].lessons] == ["Практика 01", "Практика 02"]
+    assert [les.order for les in july.subsections[0].lessons] == [1, 2]
+
+    august = course.sections[2]
+    assert [les.title for les in august.lessons] == ["Урок 1", "Урок 2"]
+    assert [les.order for les in august.lessons] == [1, 2]
+    assert "Сканирование страницы 1/" in "\n".join(logs)
 
 
-def test_scan_merges_depth3_into_level1_skips_empty_and_handles_cycles(monkeypatch, caplog):
+def test_scan_preserves_depth3_hierarchy_skips_empty_and_handles_cycles(monkeypatch, caplog):
     monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
 
     pages = {
@@ -838,22 +842,173 @@ def test_scan_merges_depth3_into_level1_skips_empty_and_handles_cycles(monkeypat
         follow_redirects=True,
     )
 
-    logs: list[str] = []
     with caplog.at_level(logging.WARNING, logger="getdump.crawler.course_parser"):
         course = scan_course(
             client,
             "https://school.energybreathing.ru/teach/control/stream/view/id/1",
             probe_count=0,
-            log_cb=logs.append,
         )
 
     assert all(count == 1 for count in fetch_counts.values())
     assert [sec.title for sec in course.sections] == ["Модуль 1"]
-    assert [les.title for les in course.sections[0].lessons] == [
-        "Прямой урок 1",
-        "Урок 2.1",
-        "Урок 3.1",
-    ]
-    assert [les.order for les in course.sections[0].lessons] == [1, 2, 3]
+    mod1 = course.sections[0]
+    assert [les.title for les in mod1.lessons] == ["Прямой урок 1"]
+    assert [les.order for les in mod1.lessons] == [1]
+    assert [sub.title for sub in mod1.subsections] == ["Контейнер 2"]
+    assert mod1.subsections[0].order == 2
+
+    c2 = mod1.subsections[0]
+    assert [les.title for les in c2.lessons] == ["Урок 2.1"]
+    assert [sub.title for sub in c2.subsections] == ["Контейнер 3"]
+    assert c2.subsections[0].order == 2
+
+    c3 = c2.subsections[0]
+    assert [les.title for les in c3.lessons] == ["Урок 3.1"]
     assert any("Пустой модуль" in rec.message and rec.levelno == logging.WARNING for rec in caplog.records)
-    assert 'Уроки "Контейнер 3" добавлены в раздел "Модуль 1"' in "\n".join(logs)
+
+
+def test_scan_5_level_hierarchy_and_dfs_card_order(monkeypatch):
+    monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
+
+    pages = {
+        "/teach/control/stream/view/id/1": """<html><body>
+            <h1>Библиотека клуба</h1>
+            <a href="/teach/control/training/view/id/10">МАЙ 2026: МУЛАДХАРА</a>
+            <a href="/teach/control/lesson/view?id=501">Хроники ясного света</a>
+        </body></html>""",
+        "/teach/control/training/view/id/10": """<html><body>
+            <h1>МАЙ 2026: МУЛАДХАРА</h1>
+            <a href="/teach/control/training/view/id/11">Муладхара: опора, безопасность и созидание</a>
+            <a href="/teach/control/stream/view/id/12">Практики месяца</a>
+        </body></html>""",
+        "/teach/control/training/view/id/11": """<html><body>
+            <h1>Муладхара: опора, безопасность и созидание</h1>
+            <a href="/teach/control/lesson/view?id=1101">Что такое Муладхара</a>
+        </body></html>""",
+        "/teach/control/stream/view/id/12": """<html><body>
+            <h1>Практики месяца</h1>
+            <a href="/teach/control/training/view/id/121">Практики Энергодыхания</a>
+            <a href="/teach/control/training/view/id/122">Музыка</a>
+            <a href="/teach/control/training/view/id/123">Эфир и бонусная практика</a>
+        </body></html>""",
+        "/teach/control/training/view/id/121": """<html><body>
+            <h1>Практики Энергодыхания</h1>
+            <a href="/teach/control/course/view/id/1211">Ежедневные практики мая</a>
+            <a href="/teach/control/course/view/id/1212">Еженедельные практики мая</a>
+        </body></html>""",
+        "/teach/control/course/view/id/1211": """<html><body>
+            <h1>Ежедневные практики мая</h1>
+            <a href="/teach/control/lesson/view?id=12111">Ежедневная практика. Возвращение жизненной силы</a>
+        </body></html>""",
+        "/teach/control/course/view/id/1212": """<html><body>
+            <h1>Еженедельные практики мая</h1>
+            <a href="/teach/control/lesson/view?id=12121">Еженедельная практика 1</a>
+        </body></html>""",
+        "/teach/control/training/view/id/122": """<html><body>
+            <h1>Музыка</h1>
+            <a href="/teach/control/lesson/view?id=1221">Музыка для медитации</a>
+        </body></html>""",
+        "/teach/control/training/view/id/123": """<html><body>
+            <h1>Эфир и бонусная практика</h1>
+            <a href="/teach/control/lesson/view?id=1231">Запись эфира</a>
+        </body></html>""",
+    }
+
+    visited_order: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        visited_order.append(request.url.path.rsplit("/", 1)[-1])
+        return httpx.Response(200, text=pages[request.url.path])
+
+    client = httpx.Client(
+        base_url="https://school.energybreathing.ru",
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+
+    course = scan_course(
+        client,
+        "https://school.energybreathing.ru/teach/control/stream/view/id/1",
+        probe_count=0,
+    )
+
+    # DFS visits entire branch of 11 before 12, and 121 -> 1211 -> 1212 before 122 -> 123
+    assert visited_order == ["1", "10", "11", "12", "121", "1211", "1212", "122", "123"]
+    assert [s.title for s in course.sections] == ["Библиотека клуба", "МАЙ 2026: МУЛАДХАРА"]
+    may = course.sections[1]
+    assert [s.title for s in may.subsections] == [
+        "Муладхара: опора, безопасность и созидание",
+        "Практики месяца",
+    ]
+    practices = may.subsections[1]
+    assert [s.title for s in practices.subsections] == [
+        "Практики Энергодыхания",
+        "Музыка",
+        "Эфир и бонусная практика",
+    ]
+    eb = practices.subsections[0]
+    assert [s.title for s in eb.subsections] == [
+        "Ежедневные практики мая",
+        "Еженедельные практики мая",
+    ]
+    assert [les.id for les in course.iter_lessons()] == [
+        "501",
+        "1101",
+        "12111",
+        "12121",
+        "1221",
+        "1231",
+    ]
+
+
+def test_scan_dfs_preserves_interleaved_lesson_and_subsection_order_and_crosslinks(monkeypatch):
+    monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
+
+    pages = {
+        "/teach/control/stream/view/id/1": """<html><body>
+            <h1>Курс</h1>
+            <a href="/teach/control/training/view/id/10">Модуль 1</a>
+            <a href="/teach/control/training/view/id/20">Модуль 2</a>
+        </body></html>""",
+        "/teach/control/training/view/id/10": """<html><body>
+            <h1>Модуль 1</h1>
+            <a href="/teach/control/lesson/view?id=101">Урок A</a>
+            <a href="/teach/control/stream/view/id/100">Пустой подраздел</a>
+            <a href="/teach/control/stream/view/id/101">Подраздел B</a>
+            <a href="/teach/control/lesson/view?id=102">Урок C</a>
+            <a href="/teach/control/training/view/id/20">Ссылка на Модуль 2</a>
+        </body></html>""",
+        "/teach/control/stream/view/id/100": """<html><body>
+            <h1>Пустой подраздел</h1>
+        </body></html>""",
+        "/teach/control/stream/view/id/101": """<html><body>
+            <h1>Подраздел B</h1>
+            <a href="/teach/control/lesson/view?id=1011">Урок B1</a>
+        </body></html>""",
+        "/teach/control/training/view/id/20": """<html><body>
+            <h1>Модуль 2</h1>
+            <a href="/teach/control/lesson/view?id=201">Урок 2.1</a>
+        </body></html>""",
+    }
+
+    client = httpx.Client(
+        base_url="https://school.getcourse.ru",
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, text=pages[req.url.path])),
+        follow_redirects=True,
+    )
+    course = scan_course(
+        client,
+        "https://school.getcourse.ru/teach/control/stream/view/id/1",
+        probe_count=0,
+    )
+
+    # Cross-link from Модуль 1 to Модуль 2 must NOT steal Модуль 2 from root
+    assert [s.title for s in course.sections] == ["Модуль 1", "Модуль 2"]
+    mod1 = course.sections[0]
+    # Empty subsection pruned, remaining children renumbered 1, 2, 3 in exact card order
+    assert [(c.order, c.title) for c in mod1.iter_children()] == [
+        (1, "Урок A"),
+        (2, "Подраздел B"),
+        (3, "Урок C"),
+    ]
+    assert [les.id for les in course.iter_lessons()] == ["101", "1011", "102", "201"]

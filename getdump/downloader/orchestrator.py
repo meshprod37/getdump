@@ -20,12 +20,13 @@ from getdump.config import (
     MEDIA_AUDIO_EXTENSIONS,
     MEDIA_MAX_SIZE_MB,
     REQUEST_DELAY_SEC,
+    WINDOWS_MAX_PATH,
 )
 from getdump.crawler.lesson_fetcher import fetch_lesson_page
 from getdump.crawler.models import Course, Lesson
 from getdump.downloader.file_downloader import write_binary_file, write_text_file
 from getdump.downloader.media_downloader import MediaDownloader
-from getdump.downloader.naming import format_numbered_name, sanitize_name
+from getdump.downloader.naming import format_numbered_name, sanitize_name, truncate_name
 from getdump.extractors.attachments import extract_attachments
 from getdump.extractors.media_finder import MediaItem, extract_embed_urls, extract_media_urls
 from getdump.extractors.quiz_extractor import (
@@ -171,12 +172,11 @@ def run_text_download(
     selected_set = set(selected_lesson_ids)
     target_lessons: list[Lesson] = []
 
-    for section in sorted(course.sections, key=lambda s: s.order):
-        for lesson in sorted(section.lessons, key=lambda les: les.order):
-            if lesson.id in selected_set:
-                target_lessons.append(lesson)
-            else:
-                report.skipped.append(lesson.id)
+    for lesson in course.iter_lessons():
+        if lesson.id in selected_set:
+            target_lessons.append(lesson)
+        else:
+            report.skipped.append(lesson.id)
 
     total = len(target_lessons)
     logger.info(
@@ -433,6 +433,7 @@ def _resolve_audio_filename(
     item_index: int,
     audio_url: str,
     content_type: str,
+    max_filename_len: int | None = None,
 ) -> str:
     """Build target audio filename from lesson folder basename and Content-Type/URL extension."""
     valid_exts = {f".{ext.lower().lstrip('.')}" for ext in MEDIA_AUDIO_EXTENSIONS}
@@ -444,23 +445,35 @@ def _resolve_audio_filename(
 
     mime_ext = AUDIO_MIME_TO_EXT.get(content_type)
     ext = mime_ext or (url_ext if url_ext in valid_exts else "")
-    return sanitize_name(f"{stem}{ext}", fallback="audio")
+    candidate = sanitize_name(f"{stem}{ext}", fallback="audio")
+    if max_filename_len is not None:
+        return truncate_name(candidate, max_filename_len, preserve_ext=True, fallback="audio")
+    return candidate
 
 
 def _find_existing_audio_match(
     lesson_base: str,
     item_index: int,
     existing_before: list[Path],
+    max_filename_len: int | None = None,
 ) -> Path | None:
     """Return pre-existing completed audio file matching lesson audio slot if already downloaded."""
     if not existing_before:
         return None
     audio_exts = {f".{ext.lower().lstrip('.')}" for ext in MEDIA_AUDIO_EXTENSIONS}
     safe_base = sanitize_name(lesson_base, fallback="audio")
-    expected_stem = (safe_base if item_index <= 1 else f"{safe_base}_{item_index}").lower()
+    raw_stem = safe_base if item_index <= 1 else f"{safe_base}_{item_index}"
+    expected_stem = raw_stem.lower()
+    truncated_stems: set[str] = {expected_stem}
+    if max_filename_len is not None:
+        for ext in audio_exts:
+            truncated = Path(
+                truncate_name(f"{raw_stem}{ext}", max_filename_len, preserve_ext=True, fallback="audio")
+            ).stem.lower()
+            truncated_stems.add(truncated)
 
     for existing in existing_before:
-        if existing.suffix.lower() in audio_exts and existing.stem.lower() == expected_stem:
+        if existing.suffix.lower() in audio_exts and existing.stem.lower() in truncated_stems:
             return existing
     return None
 
@@ -483,6 +496,7 @@ def _download_direct_audio_items(
     skipped_paths: list[Path] = []
     max_bytes = MEDIA_MAX_SIZE_MB * 1024 * 1024
     lesson_base = sanitize_name(media_dir.parent.name, fallback="audio")
+    max_filename_len = max(12, WINDOWS_MAX_PATH - len(str(media_dir)) - 15)
     saved_or_skipped_count = 0
 
     for item in media_items:
@@ -490,7 +504,12 @@ def _download_direct_audio_items(
             audio_url = urllib.parse.urljoin(base_url, item.url)
             next_index = saved_or_skipped_count + 1
 
-            already_present = _find_existing_audio_match(lesson_base, next_index, existing_before)
+            already_present = _find_existing_audio_match(
+                lesson_base,
+                next_index,
+                existing_before,
+                max_filename_len=max_filename_len,
+            )
             if already_present is not None:
                 skipped_paths.append(already_present)
                 saved_or_skipped_count += 1
@@ -529,7 +548,13 @@ def _download_direct_audio_items(
                 report.errors.append((lesson.title, err_msg))
                 continue
 
-            file_name = _resolve_audio_filename(lesson_base, next_index, audio_url, ct)
+            file_name = _resolve_audio_filename(
+                lesson_base,
+                next_index,
+                audio_url,
+                ct,
+                max_filename_len=max_filename_len,
+            )
             written_file = write_binary_file(media_dir / file_name, content)
             downloaded_paths.append(written_file)
             saved_or_skipped_count += 1
@@ -603,12 +628,9 @@ def run_media_download(
     lesson_paths: dict[str, Path] = plan.get("lesson_paths", {})
 
     selected_set = set(selected_lesson_ids)
-    target_lessons: list[Lesson] = []
-
-    for section in sorted(course.sections, key=lambda s: s.order):
-        for lesson in sorted(section.lessons, key=lambda les: les.order):
-            if lesson.id in selected_set:
-                target_lessons.append(lesson)
+    target_lessons: list[Lesson] = [
+        lesson for lesson in course.iter_lessons() if lesson.id in selected_set
+    ]
 
     total = len(target_lessons)
     logger.info(

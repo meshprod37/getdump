@@ -149,10 +149,10 @@ def run_cli(args_list: list[str] | None = None) -> int:
         sys.stderr.write(f"Критическая ошибка при сканировании структуры курса: {exc}\n")
         return 2
 
-    all_lessons = [les for sec in course.sections for les in sec.lessons]
+    all_lessons = list(course.iter_lessons())
     total_scanned = len(all_lessons)
     print(
-        f"Курс: '{course.title}', разделов: {len(course.sections)}, уроков: {total_scanned}"
+        f"Курс: '{course.title}', разделов: {course.count_sections()}, уроков: {total_scanned}"
     )
 
     if args.only:

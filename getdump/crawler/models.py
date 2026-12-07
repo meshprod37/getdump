@@ -1,5 +1,6 @@
 """Data models for courses, sections, lessons, and content blocks."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -39,12 +40,39 @@ class Lesson:
 
 @dataclass
 class Section:
-    """Блок/модуль курса."""
+    """Блок/модуль курса (может содержать уроки и вложенные подразделы)."""
 
     id: str
     title: str
     order: int
     lessons: list[Lesson] = field(default_factory=list)
+    subsections: list["Section"] = field(default_factory=list)
+
+    def iter_children(self) -> list["Lesson | Section"]:
+        """Return direct lessons and subsections sorted by sibling order."""
+        tagged: list[tuple[int, int, int, Lesson | Section]] = []
+        for idx, lesson in enumerate(self.lessons):
+            tagged.append((lesson.order, 0, idx, lesson))
+        for idx, sub in enumerate(self.subsections):
+            tagged.append((sub.order, 1, idx, sub))
+        tagged.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [item[3] for item in tagged]
+
+    def iter_lessons(self) -> Iterator[Lesson]:
+        """Yield all lessons in this section and its subsections in DFS display order."""
+        for child in self.iter_children():
+            if isinstance(child, Lesson):
+                yield child
+            else:
+                yield from child.iter_lessons()
+
+    def count_lessons(self) -> int:
+        """Return total number of lessons in this section and all nested subsections."""
+        return len(self.lessons) + sum(sub.count_lessons() for sub in self.subsections)
+
+    def count_sections(self) -> int:
+        """Return total number of sections in this subtree (including self)."""
+        return 1 + sum(sub.count_sections() for sub in self.subsections)
 
 
 @dataclass
@@ -55,3 +83,16 @@ class Course:
     title: str
     url: str
     sections: list[Section] = field(default_factory=list)
+
+    def iter_lessons(self) -> Iterator[Lesson]:
+        """Yield all lessons across the course hierarchy in DFS display order."""
+        for section in sorted(self.sections, key=lambda s: s.order):
+            yield from section.iter_lessons()
+
+    def count_lessons(self) -> int:
+        """Return total number of lessons across all sections and subsections."""
+        return sum(sec.count_lessons() for sec in self.sections)
+
+    def count_sections(self) -> int:
+        """Return total number of sections across all nesting levels."""
+        return sum(sec.count_sections() for sec in self.sections)

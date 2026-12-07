@@ -3,9 +3,8 @@
 import logging
 import re
 import time
-from collections import deque
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urljoin
 
 import httpx
@@ -127,14 +126,33 @@ def _http_get_with_retries(client: httpx.Client, url: str) -> httpx.Response | N
 
 
 @dataclass
-class _QueueItem:
-    """Item in the BFS container traversal queue."""
+class _PendingContainer:
+    """Discovered child container scheduled for DFS traversal."""
 
     key: str
     url: str
     card_title: str
     depth: int
-    root_section_key: str | None = None
+    sec_id: str
+
+
+@dataclass
+class _ScanState:
+    """Shared traversal state across recursive DFS container scanning."""
+
+    entry_url: str
+    base_domain: str
+    log_cb: Callable[[str], None] | None
+    seen_container_keys: set[str] = field(default_factory=set)
+    seen_urls: set[str] = field(default_factory=set)
+    seen_lesson_ids: set[str] = field(default_factory=set)
+    used_section_ids: set[str] = field(default_factory=lambda: {"entry"})
+    pages_fetched: int = 0
+    pending_count: int = 1
+    limit_warned: bool = False
+    entry_title: str = "Курс"
+    course_id: str = "course"
+    error_course: Course | None = None
 
 
 def _clean_text_parts(strings: Iterable[str]) -> str:
@@ -332,7 +350,7 @@ def _probe_lessons(client: httpx.Client, course: Course, probe_count: int) -> No
     """Probe accessibility for the first *probe_count* lessons in *course*."""
     if probe_count <= 0:
         return
-    all_found_lessons = [les for sec in course.sections for les in sec.lessons]
+    all_found_lessons = list(course.iter_lessons())
     for lesson in all_found_lessons[:probe_count]:
         try:
             fetch_lesson_page(client, lesson)
@@ -481,277 +499,333 @@ def _warn_if_cards_without_containers(
     )
 
 
-def _scan_containers_bfs(
+def _allocate_section_id(child_id: str, child_key: str, used_ids: set[str]) -> str:
+    """Return a unique section ID preferring numeric *child_id* then *child_key*."""
+    candidate = child_id if child_id not in used_ids else child_key
+    if candidate in used_ids:
+        idx = 2
+        while f"{candidate}_{idx}" in used_ids:
+            idx += 1
+        candidate = f"{candidate}_{idx}"
+    used_ids.add(candidate)
+    return candidate
+
+
+def _visit_container(
+    client: httpx.Client,
+    state: _ScanState,
+    item: _PendingContainer,
+) -> Section | None:
+    """Fetch and recursively parse a single container page in DFS order."""
+    if state.pages_fetched >= MAX_CONTAINER_PAGES:
+        if not state.limit_warned:
+            state.limit_warned = True
+            warn_msg = (
+                f"Превышен лимит сканирования страниц ({MAX_CONTAINER_PAGES}); "
+                f"оставшиеся {state.pending_count} страниц пропущены."
+            )
+            logger.warning(warn_msg)
+            if state.log_cb:
+                state.log_cb(warn_msg)
+        return None
+
+    state.pending_count = max(0, state.pending_count - 1)
+    current_num = state.pages_fetched + 1
+    total_known = state.pages_fetched + 1 + state.pending_count
+    display_name = item.card_title or item.url
+    progress_msg = f"Сканирование страницы {current_num}/{total_known}: {display_name}"
+    logger.info(progress_msg)
+    if state.log_cb:
+        state.log_cb(progress_msg)
+
+    resp = _http_get_with_retries(client, item.url)
+    state.pages_fetched += 1
+
+    if resp is None:
+        if item.depth == 0:
+            logger.warning("Failed to fetch entry page: %s", state.entry_url)
+            state.error_course = Course(
+                id="0",
+                title="Ошибка загрузки страницы",
+                url=state.entry_url,
+                sections=[],
+            )
+        else:
+            logger.warning("Failed to fetch container page: %s", item.url)
+        return None
+
+    final_url = str(resp.url)
+    if LOGIN_PATH_MARKER in final_url or LOGIN_PATH_MARKER in resp.url.path:
+        if item.depth == 0:
+            logger.warning("Course scan redirected to login page: %s", final_url)
+            state.error_course = Course(
+                id="0",
+                title="Не авторизован",
+                url=state.entry_url,
+                sections=[],
+            )
+        else:
+            logger.warning("Container page redirected to login page: %s", final_url)
+        return None
+
+    if resp.status_code >= 400:
+        logger.warning("HTTP error %d on container page: %s", resp.status_code, item.url)
+        if item.depth > 0:
+            return None
+
+    state.seen_urls.add(final_url)
+    final_key = _extract_container_key(final_url)
+    if final_key:
+        state.seen_container_keys.add(final_key)
+
+    html_text = resp.text
+    soup = BeautifulSoup(html_text, "html.parser")
+
+    h1_title = _extract_h1_title(soup)
+    if item.depth == 0:
+        state.entry_title = h1_title or _extract_doc_title(soup) or "Курс"
+        hint_training_match = re.search(
+            r"window\.trainingId\s*=\s*['\"]?(\d+)['\"]?", html_text
+        )
+        if hint_training_match:
+            state.course_id = hint_training_match.group(1)
+        page_title = state.entry_title
+    else:
+        page_title = (
+            h1_title
+            or item.card_title
+            or _extract_doc_title(soup)
+            or f"Модуль {item.key}"
+        )
+
+    _strip_container_chrome(soup)
+
+    all_hrefs: list[str] = []
+    unrecognized_hrefs: list[str] = []
+    lesson_links_found = 0
+    container_links_found = 0
+    any_child_containers_found = False
+    url_base = final_url or state.base_domain or state.entry_url
+
+    raw_items: list[tuple[str, Lesson | _PendingContainer]] = []
+    entry_direct_sections_map: dict[str, Section] = {}
+    entry_direct_sections_order: list[str] = []
+
+    for anchor in soup.find_all("a"):
+        href = anchor.get("href", "")
+        if not isinstance(href, str):
+            continue
+        href = href.strip()
+        if not href or href == "#" or href.startswith("javascript:"):
+            continue
+
+        all_hrefs.append(href)
+
+        lesson_id = extract_lesson_id(href)
+        if lesson_id:
+            lesson_links_found += 1
+            if lesson_id in state.seen_lesson_ids:
+                continue
+            state.seen_lesson_ids.add(lesson_id)
+
+            lesson_title = _extract_link_title(anchor, fallback=f"Урок {lesson_id}")
+            lesson_url = urljoin(url_base, href)
+            lesson = Lesson(
+                id=lesson_id,
+                title=lesson_title,
+                url=lesson_url,
+                order=0,
+            )
+            raw_items.append(("lesson", lesson))
+
+            if item.depth == 0:
+                sec_key, sec_title = _find_section_for_anchor(anchor, state.entry_title)
+                if sec_key not in entry_direct_sections_map:
+                    sec_order = len(entry_direct_sections_order) + 1
+                    sec_id = sec_key if not sec_key.isdigit() else f"section-{sec_order}"
+                    entry_direct_sections_map[sec_key] = Section(
+                        id=sec_id,
+                        title=sec_title,
+                        order=sec_order,
+                        lessons=[],
+                    )
+                    entry_direct_sections_order.append(sec_key)
+                sec_target = entry_direct_sections_map[sec_key]
+                sec_target.lessons.append(
+                    Lesson(
+                        id=lesson_id,
+                        title=lesson_title,
+                        url=lesson_url,
+                        order=len(sec_target.lessons) + 1,
+                    )
+                )
+            continue
+
+        child_key = _extract_container_key(href)
+        if child_key:
+            container_links_found += 1
+            any_child_containers_found = True
+            child_url = urljoin(url_base, href)
+            if child_key in state.seen_container_keys or child_url in state.seen_urls:
+                continue
+            state.seen_container_keys.add(child_key)
+            state.seen_urls.add(child_url)
+
+            child_id = extract_container_id(href) or child_key
+            card_title = _extract_link_title(anchor, fallback=f"Модуль {child_id}")
+            next_depth = item.depth + 1
+
+            if next_depth <= MAX_SCAN_DEPTH:
+                child_sec_id = _allocate_section_id(child_id, child_key, state.used_section_ids)
+                pending = _PendingContainer(
+                    key=child_key,
+                    url=child_url,
+                    card_title=card_title,
+                    depth=next_depth,
+                    sec_id=child_sec_id,
+                )
+                raw_items.append(("container", pending))
+                state.pending_count += 1
+            else:
+                logger.warning(
+                    "Достигнута максимальная глубина сканирования (%d), пропуск: %s",
+                    MAX_SCAN_DEPTH,
+                    child_url,
+                )
+            continue
+
+        unrecognized_hrefs.append(href)
+
+    _warn_if_cards_without_containers(
+        soup=soup,
+        page_title=page_title,
+        all_hrefs=all_hrefs,
+        unrecognized_hrefs=unrecognized_hrefs,
+        lesson_links_found=lesson_links_found,
+        container_links_found=container_links_found,
+    )
+
+    if item.depth == 0:
+        entry_flat_lessons: list[Lesson] = [
+            obj for kind, obj in raw_items if kind == "lesson" and isinstance(obj, Lesson)
+        ]
+        ordered_sections: list[Section] = []
+
+        if entry_flat_lessons:
+            if any_child_containers_found or len(entry_direct_sections_order) <= 1:
+                for idx, les in enumerate(entry_flat_lessons, start=1):
+                    les.order = idx
+                ordered_sections.append(
+                    Section(
+                        id="entry",
+                        title=state.entry_title,
+                        order=1,
+                        lessons=entry_flat_lessons,
+                    )
+                )
+            else:
+                for key in entry_direct_sections_order:
+                    ordered_sections.append(entry_direct_sections_map[key])
+
+        for kind, obj in raw_items:
+            if kind != "container" or not isinstance(obj, _PendingContainer):
+                continue
+            if state.limit_warned:
+                break
+            sub_sec = _visit_container(client, state, obj)
+            if sub_sec is None:
+                if state.limit_warned:
+                    break
+                continue
+            if sub_sec.count_lessons() > 0:
+                ordered_sections.append(sub_sec)
+            else:
+                warn_msg = f'Раздел "{sub_sec.title}" не содержит уроков и пропущен.'
+                logger.warning(warn_msg)
+                if state.log_cb:
+                    state.log_cb(warn_msg)
+
+        for idx, sec in enumerate(ordered_sections, start=1):
+            sec.order = idx
+
+        return Section(
+            id="root",
+            title=state.entry_title,
+            order=0,
+            subsections=ordered_sections,
+        )
+
+    resolved_children: list[Lesson | Section] = []
+    for kind, obj in raw_items:
+        if kind == "lesson" and isinstance(obj, Lesson):
+            resolved_children.append(obj)
+        elif kind == "container" and isinstance(obj, _PendingContainer):
+            if state.limit_warned:
+                break
+            sub_sec = _visit_container(client, state, obj)
+            if sub_sec is None:
+                if state.limit_warned:
+                    break
+                continue
+            if sub_sec.count_lessons() > 0:
+                resolved_children.append(sub_sec)
+            else:
+                warn_msg = f'Раздел "{sub_sec.title}" не содержит уроков и пропущен.'
+                logger.warning(warn_msg)
+                if state.log_cb:
+                    state.log_cb(warn_msg)
+
+    lessons: list[Lesson] = []
+    subsections: list[Section] = []
+    for idx, child in enumerate(resolved_children, start=1):
+        child.order = idx
+        if isinstance(child, Lesson):
+            lessons.append(child)
+        else:
+            subsections.append(child)
+
+    return Section(
+        id=item.sec_id,
+        title=page_title,
+        order=0,
+        lessons=lessons,
+        subsections=subsections,
+    )
+
+
+def _scan_containers_dfs(
     client: httpx.Client,
     entry_url: str,
     base_domain: str,
     probe_count: int,
     log_cb: Callable[[str], None] | None,
 ) -> Course:
-    """Perform BFS traversal across container pages (stream -> modules -> lessons)."""
+    """Perform DFS traversal across container pages preserving full nested hierarchy."""
     entry_key = _extract_container_key(entry_url) or entry_url
-    queue: deque[_QueueItem] = deque(
-        [_QueueItem(key=entry_key, url=entry_url, card_title="", depth=0)]
+    state = _ScanState(
+        entry_url=entry_url,
+        base_domain=base_domain,
+        log_cb=log_cb,
+        seen_container_keys={entry_key},
+        seen_urls={entry_url},
+        course_id=extract_container_id(entry_url) or "course",
     )
-    seen_container_keys: set[str] = {entry_key}
-    seen_urls: set[str] = {entry_url}
-    seen_lesson_ids: set[str] = set()
 
-    entry_title = "Курс"
-    course_id = extract_container_id(entry_url) or "course"
-    entry_flat_lessons: list[Lesson] = []
-    entry_direct_sections_map: dict[str, Section] = {}
-    entry_direct_sections_order: list[str] = []
+    root_item = _PendingContainer(
+        key=entry_key,
+        url=entry_url,
+        card_title="",
+        depth=0,
+        sec_id="root",
+    )
+    root_section = _visit_container(client, state, root_item)
+    if state.error_course is not None:
+        return state.error_course
 
-    child_sections_map: dict[str, Section] = {}
-    child_sections_order: list[str] = []
-    any_child_containers_found = False
-    pages_fetched = 0
-
-    while queue:
-        if pages_fetched >= MAX_CONTAINER_PAGES:
-            warn_msg = (
-                f"Превышен лимит сканирования страниц ({MAX_CONTAINER_PAGES}); "
-                f"оставшиеся {len(queue)} страниц пропущены."
-            )
-            logger.warning(warn_msg)
-            if log_cb:
-                log_cb(warn_msg)
-            break
-
-        item = queue.popleft()
-        current_num = pages_fetched + 1
-        total_known = pages_fetched + 1 + len(queue)
-        display_name = item.card_title or item.url
-        progress_msg = f"Сканирование страницы {current_num}/{total_known}: {display_name}"
-        logger.info(progress_msg)
-        if log_cb:
-            log_cb(progress_msg)
-
-        resp = _http_get_with_retries(client, item.url)
-        pages_fetched += 1
-
-        if resp is None:
-            if item.depth == 0:
-                logger.warning("Failed to fetch entry page: %s", entry_url)
-                return Course(
-                    id="0",
-                    title="Ошибка загрузки страницы",
-                    url=entry_url,
-                    sections=[],
-                )
-            logger.warning("Failed to fetch container page: %s", item.url)
-            continue
-
-        final_url = str(resp.url)
-        if LOGIN_PATH_MARKER in final_url or LOGIN_PATH_MARKER in resp.url.path:
-            if item.depth == 0:
-                logger.warning("Course scan redirected to login page: %s", final_url)
-                return Course(id="0", title="Не авторизован", url=entry_url, sections=[])
-            logger.warning("Container page redirected to login page: %s", final_url)
-            continue
-
-        if resp.status_code >= 400:
-            logger.warning(
-                "HTTP error %d on container page: %s", resp.status_code, item.url
-            )
-            if item.depth > 0:
-                continue
-
-        seen_urls.add(final_url)
-        final_key = _extract_container_key(final_url)
-        if final_key:
-            seen_container_keys.add(final_key)
-
-        html_text = resp.text
-        soup = BeautifulSoup(html_text, "html.parser")
-
-        h1_title = _extract_h1_title(soup)
-        if item.depth == 0:
-            entry_title = h1_title or _extract_doc_title(soup) or "Курс"
-            hint_training_match = re.search(
-                r"window\.trainingId\s*=\s*['\"]?(\d+)['\"]?", html_text
-            )
-            if hint_training_match:
-                course_id = hint_training_match.group(1)
-            page_title = entry_title
-        else:
-            page_title = (
-                h1_title
-                or item.card_title
-                or _extract_doc_title(soup)
-                or f"Модуль {item.key}"
-            )
-            if item.key in child_sections_map:
-                child_sections_map[item.key].title = page_title
-
-        _strip_container_chrome(soup)
-
-        all_hrefs: list[str] = []
-        unrecognized_hrefs: list[str] = []
-        lesson_links_found = 0
-        container_links_found = 0
-        merged_lessons_count = 0
-        target_section_key = item.root_section_key or item.key
-        url_base = final_url or base_domain or entry_url
-
-        for anchor in soup.find_all("a"):
-            href = anchor.get("href", "")
-            if not isinstance(href, str):
-                continue
-            href = href.strip()
-            if not href or href == "#" or href.startswith("javascript:"):
-                continue
-
-            all_hrefs.append(href)
-
-            lesson_id = extract_lesson_id(href)
-            if lesson_id:
-                lesson_links_found += 1
-                if lesson_id in seen_lesson_ids:
-                    continue
-                seen_lesson_ids.add(lesson_id)
-
-                lesson_title = _extract_link_title(anchor, fallback=f"Урок {lesson_id}")
-                lesson_url = urljoin(url_base, href)
-
-                if item.depth == 0:
-                    entry_flat_lessons.append(
-                        Lesson(
-                            id=lesson_id,
-                            title=lesson_title,
-                            url=lesson_url,
-                            order=len(entry_flat_lessons) + 1,
-                        )
-                    )
-                    sec_key, sec_title = _find_section_for_anchor(anchor, entry_title)
-                    if sec_key not in entry_direct_sections_map:
-                        sec_order = len(entry_direct_sections_order) + 1
-                        sec_id = sec_key if not sec_key.isdigit() else f"section-{sec_order}"
-                        entry_direct_sections_map[sec_key] = Section(
-                            id=sec_id,
-                            title=sec_title,
-                            order=sec_order,
-                            lessons=[],
-                        )
-                        entry_direct_sections_order.append(sec_key)
-                    sec_target = entry_direct_sections_map[sec_key]
-                    sec_target.lessons.append(
-                        Lesson(
-                            id=lesson_id,
-                            title=lesson_title,
-                            url=lesson_url,
-                            order=len(sec_target.lessons) + 1,
-                        )
-                    )
-                else:
-                    target_sec = child_sections_map[target_section_key]
-                    target_sec.lessons.append(
-                        Lesson(
-                            id=lesson_id,
-                            title=lesson_title,
-                            url=lesson_url,
-                            order=len(target_sec.lessons) + 1,
-                        )
-                    )
-                    if item.depth >= 2:
-                        merged_lessons_count += 1
-                continue
-
-            child_key = _extract_container_key(href)
-            if child_key:
-                container_links_found += 1
-                any_child_containers_found = True
-                child_url = urljoin(url_base, href)
-                if child_key in seen_container_keys or child_url in seen_urls:
-                    continue
-                seen_container_keys.add(child_key)
-                seen_urls.add(child_url)
-
-                child_id = extract_container_id(href) or child_key
-                card_title = _extract_link_title(anchor, fallback=f"Модуль {child_id}")
-                next_depth = item.depth + 1
-
-                if item.depth == 0:
-                    sec_id = child_id if child_id not in child_sections_map else child_key
-                    child_sections_map[child_key] = Section(
-                        id=sec_id,
-                        title=card_title,
-                        order=0,
-                        lessons=[],
-                    )
-                    child_sections_order.append(child_key)
-                    next_root_key = child_key
-                else:
-                    next_root_key = target_section_key
-
-                if next_depth <= MAX_SCAN_DEPTH:
-                    queue.append(
-                        _QueueItem(
-                            key=child_key,
-                            url=child_url,
-                            card_title=card_title,
-                            depth=next_depth,
-                            root_section_key=next_root_key,
-                        )
-                    )
-                else:
-                    logger.warning(
-                        "Достигнута максимальная глубина сканирования (%d), пропуск: %s",
-                        MAX_SCAN_DEPTH,
-                        child_url,
-                    )
-                continue
-
-            unrecognized_hrefs.append(href)
-
-        if item.depth >= 2 and merged_lessons_count > 0:
-            root_title = child_sections_map[target_section_key].title
-            merge_msg = f'Уроки "{page_title}" добавлены в раздел "{root_title}"'
-            logger.info(merge_msg)
-            if log_cb:
-                log_cb(merge_msg)
-
-        _warn_if_cards_without_containers(
-            soup=soup,
-            page_title=page_title,
-            all_hrefs=all_hrefs,
-            unrecognized_hrefs=unrecognized_hrefs,
-            lesson_links_found=lesson_links_found,
-            container_links_found=container_links_found,
-        )
-
-    ordered_sections: list[Section] = []
-    if entry_flat_lessons:
-        if any_child_containers_found or len(entry_direct_sections_order) <= 1:
-            ordered_sections.append(
-                Section(
-                    id="entry",
-                    title=entry_title,
-                    order=1,
-                    lessons=entry_flat_lessons,
-                )
-            )
-        else:
-            for key in entry_direct_sections_order:
-                ordered_sections.append(entry_direct_sections_map[key])
-
-    for child_key in child_sections_order:
-        sec = child_sections_map[child_key]
-        if sec.lessons:
-            ordered_sections.append(sec)
-        else:
-            warn_msg = f'Раздел "{sec.title}" не содержит уроков и пропущен.'
-            logger.warning(warn_msg)
-            if log_cb:
-                log_cb(warn_msg)
-
-    for idx, sec in enumerate(ordered_sections, start=1):
-        sec.order = idx
-
+    ordered_sections = root_section.subsections if root_section else []
     course = Course(
-        id=course_id,
-        title=entry_title,
+        id=state.course_id,
+        title=state.entry_title,
         url=entry_url,
         sections=ordered_sections,
     )
@@ -768,9 +842,10 @@ def scan_course(
     """Scan and build the complete Course structure from an entry URL.
 
     - Determines entry page type: lesson, container (stream/course/training), or unknown.
-    - For container entry URLs, performs BFS across nested containers up to
+    - For container entry URLs, performs DFS across nested containers up to
       MAX_SCAN_DEPTH and MAX_CONTAINER_PAGES, stripping navigation chrome and
-      back-links before extracting lesson and child-container links.
+      back-links before extracting lesson and child-container links while
+      preserving the full nested section hierarchy and site card order.
     - For lesson or unknown entry URLs, parses the single page as before.
     - Deduplicates lesson IDs and container IDs (first occurrence wins).
     - Gracefully handles login redirects, network errors, and unknown DOM without raising.
@@ -781,7 +856,7 @@ def scan_course(
         logger.info("Scanning course from entry URL: %s (base domain: %s)", entry_url, base_domain)
 
         if is_container_url(entry_url):
-            return _scan_containers_bfs(
+            return _scan_containers_dfs(
                 client=client,
                 entry_url=entry_url,
                 base_domain=base_domain,

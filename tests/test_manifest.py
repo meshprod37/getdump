@@ -232,3 +232,10 @@ def test_manifest_and_section_indexes_match_gui_tree_after_nested_scan(tmp_path:
         for sec in tree
     ]
     assert manifest_sections == gui_sections
+
+    # Nested subsection lessons appear under #### headings in manifest
+    assert "### 02_Практики июля" in manifest_text
+    assert "#### 01_Практика 01" in manifest_text
+    assert "#### 02_Практика 02" in manifest_text
+    assert "- Разделов: 4" in manifest_text
+    assert "- Уроков: 6" in manifest_text

@@ -3,7 +3,9 @@
 from getdump.downloader.naming import (
     format_numbered_name,
     resolve_collision,
+    resolve_collision_within_limit,
     sanitize_name,
+    truncate_name,
 )
 
 
@@ -72,3 +74,31 @@ def test_resolve_collision_with_extension():
 
     unused = resolve_collision("audio.mp3", existing)
     assert unused == "audio.mp3"
+
+
+def test_truncate_name_preserves_ext_or_folder_prefix():
+    assert truncate_name("very_long_document_name.pdf", 12, preserve_ext=True) == "very_lon.pdf"
+    assert truncate_name("01_Практика. Возвращение силы", 15, preserve_ext=False) == "01_Практика. Во"
+    assert truncate_name("CON_long_name", 3, preserve_ext=False) == "_CO"
+
+
+def test_resolve_collision_within_limit():
+    existing = {"01_Очень длинн", "01_Очень дли_1"}
+    resolved = resolve_collision_within_limit(
+        "01_Очень длинное название",
+        existing,
+        max_length=14,
+        preserve_ext=False,
+    )
+    assert resolved == "01_Очень дли_2"
+    assert len(resolved) <= 14
+
+    file_existing = {"report_lo.pdf"}
+    file_resolved = resolve_collision_within_limit(
+        "report_long_name.pdf",
+        file_existing,
+        max_length=13,
+        preserve_ext=True,
+    )
+    assert file_resolved == "report_1.pdf"
+    assert len(file_resolved) <= 13

@@ -165,3 +165,85 @@ def test_course_tree_panel_section_label_and_cascade_checkbox(monkeypatch):
     created_checkboxes[0]["command"]()
     assert panel.get_selected_lesson_ids() == ["101", "102"]
     assert len(selection_events) >= 3
+
+
+def test_build_tree_data_nested_sections_and_cascade(monkeypatch):
+    l1 = Lesson(id="101", title="Прямой урок", url="http://example.com/101", order=1)
+    l2 = Lesson(id="201", title="Глубокий урок 1", url="http://example.com/201", order=1)
+    l3 = Lesson(id="202", title="Глубокий урок 2", url="http://example.com/202", order=2)
+    leaf_sub = Section(id="sub_leaf", title="Группа", order=1, lessons=[l2, l3])
+    mid_sub = Section(id="sub_mid", title="Подраздел", order=2, subsections=[leaf_sub])
+    root_sec = Section(
+        id="root_sec",
+        title="Месяц",
+        order=1,
+        lessons=[l1],
+        subsections=[mid_sub],
+    )
+    course = Course(id="c1", title="Библиотека", url="http://example.com", sections=[root_sec])
+
+    tree = build_tree_data(course)
+    assert len(tree) == 1
+    assert format_section_label(tree[0]) == "01. Месяц (3)"
+    assert [c.title for c in tree[0].children] == ["Прямой урок", "Подраздел"]
+    assert format_section_label(tree[0].children[1]) == "02. Подраздел (2)"
+    assert format_section_label(tree[0].children[1].children[0]) == "01. Группа (2)"
+
+    class FakeVar:
+        def __init__(self, value: bool = True) -> None:
+            self._value = value
+
+        def get(self) -> bool:
+            return self._value
+
+        def set(self, value: bool) -> None:
+            self._value = bool(value)
+
+    created_checkboxes: list[dict] = []
+
+    class FakeCheckBox:
+        def __init__(self, master, **kwargs) -> None:
+            self.kwargs = kwargs
+            created_checkboxes.append(kwargs)
+
+        def grid(self, *args, **kwargs) -> None:
+            pass
+
+        def destroy(self) -> None:
+            pass
+
+    class FakeLabel:
+        def __init__(self, master, **kwargs) -> None:
+            pass
+
+        def grid(self, *args, **kwargs) -> None:
+            pass
+
+        def grid_forget(self) -> None:
+            pass
+
+    monkeypatch.setattr(ctk.CTkScrollableFrame, "__init__", lambda self, m, **kw: None)
+    monkeypatch.setattr(ctk, "BooleanVar", FakeVar)
+    monkeypatch.setattr(ctk, "CTkCheckBox", FakeCheckBox)
+    monkeypatch.setattr(ctk, "CTkLabel", FakeLabel)
+    monkeypatch.setattr(ctk, "CTkFont", lambda **kw: kw)
+    monkeypatch.setattr(CourseTreePanel, "grid_columnconfigure", lambda self, *a, **kw: None)
+
+    panel = CourseTreePanel(None)
+    panel.populate(tree)
+    assert panel.get_selected_lesson_ids() == ["101", "201", "202"]
+    assert [les.id for les in panel.get_selected_lessons()] == ["101", "201", "202"]
+
+    # Uncheck mid_sub -> unchecks leaf_sub, 201, 202 and syncs root_sec to False
+    panel._section_vars["sub_mid"].set(False)
+    panel._on_section_toggled("sub_mid")
+    assert panel.get_selected_lesson_ids() == ["101"]
+    assert panel._section_vars["sub_leaf"].get() is False
+    assert panel._section_vars["root_sec"].get() is False
+
+    # Re-check sub_leaf -> syncs sub_mid and root_sec back to True
+    panel._section_vars["sub_leaf"].set(True)
+    panel._on_section_toggled("sub_leaf")
+    assert panel.get_selected_lesson_ids() == ["101", "201", "202"]
+    assert panel._section_vars["sub_mid"].get() is True
+    assert panel._section_vars["root_sec"].get() is True

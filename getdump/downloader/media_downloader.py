@@ -9,8 +9,8 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Any
 
-from getdump.config import LOGIN_PATH_MARKER
-from getdump.downloader.naming import resolve_collision, sanitize_name
+from getdump.config import LOGIN_PATH_MARKER, WINDOWS_MAX_PATH
+from getdump.downloader.naming import resolve_collision_within_limit, sanitize_name
 
 logger = logging.getLogger(__name__)
 
@@ -164,8 +164,10 @@ class MediaDownloader:
         # 2. Ensure media directory exists
         media_dir.mkdir(parents=True, exist_ok=True)
 
-        # 3. Configure yt-dlp options
-        outtmpl = str(media_dir / "%(title)s.%(ext)s")
+        # 3. Configure yt-dlp options (cap title length to stay within Windows MAX_PATH)
+        # Overhead: path separator (1) + yt-dlp format/part suffixes like '.f137.mp4.part' (~24)
+        max_title_len = max(12, WINDOWS_MAX_PATH - len(str(media_dir)) - 25)
+        outtmpl = str(media_dir / f"%(title).{max_title_len}s.%(ext)s")
         yt_logger = _YtLogger(log_cb=self._log_cb)
 
         ydl_opts: dict[str, Any] = {
@@ -295,8 +297,12 @@ class MediaDownloader:
                     existing_names = {
                         p.name for p in media_dir.iterdir() if p != file_path
                     }
-                    target_name = resolve_collision(
-                        f"{fallback_base}{file_path.suffix}", existing_names
+                    max_file_len = max(12, WINDOWS_MAX_PATH - len(str(media_dir)) - 1)
+                    target_name = resolve_collision_within_limit(
+                        f"{fallback_base}{file_path.suffix}",
+                        existing_names,
+                        max_length=max_file_len,
+                        preserve_ext=True,
                     )
                     target_path = media_dir / target_name
                     file_path.replace(target_path)

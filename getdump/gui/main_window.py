@@ -352,12 +352,13 @@ class MainWindow(ctk.CTk):
                 log_cb=lambda msg: self.queue.put(("log", msg)),
             )
 
-            total_lessons = sum(len(s.lessons) for s in course.sections)
+            total_sections = course.count_sections()
+            total_lessons = course.count_lessons()
             self.queue.put(
                 (
                     "log",
                     f"Сканирование завершено: '{course.title}', "
-                    f"найдено: {len(course.sections)} разделов, {total_lessons} уроков.",
+                    f"найдено: {total_sections} разделов, {total_lessons} уроков.",
                 )
             )
             self.queue.put(("scan_result", course, session))
@@ -546,9 +547,10 @@ class MainWindow(ctk.CTk):
                 if session is not None:
                     self._session = session
 
-                total_lessons = sum(len(s.lessons) for s in course.sections)
+                total_sections = course.count_sections()
+                total_lessons = course.count_lessons()
                 self.scan_status_label.configure(
-                    text=f"найдено: {len(course.sections)} разделов, {total_lessons} уроков",
+                    text=f"найдено: {total_sections} разделов, {total_lessons} уроков",
                     text_color="#2ecc71" if total_lessons > 0 else "gray",
                 )
                 tree_data = build_tree_data(course)

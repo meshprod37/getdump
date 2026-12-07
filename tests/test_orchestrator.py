@@ -1089,22 +1089,25 @@ def test_run_media_download_two_mp3_files_and_eight_lesson_section_criterion(
     assert report.total_downloaded == 6
     assert ytdl_urls == ["https://player.kinescope.io/embed/kin-206"]
 
-    course_dir = tmp_path / "Энергодыхание" / "01_Энергодыхание"
-    les1_mp3 = (
-        course_dir
-        / "01_Практика энергодыхания_ осознание и активация корневой энергии"
-        / "media"
-        / "01_Практика энергодыхания_ осознание и активация корневой энергии.mp3"
-    )
-    assert les1_mp3.is_file()
+    from getdump.config import WINDOWS_MAX_PATH
+    from getdump.storage.layout import plan_course_dirs
 
-    les2_dir = course_dir / "02_Две аудиозаписи" / "media"
+    plan = plan_course_dirs(course, tmp_path)
+    course_dir = plan["section_paths"]["entry"]
+    les1_dir = plan["lesson_paths"]["201"]
+    les1_mp3_candidates = list((les1_dir / "media").glob("*.mp3"))
+    assert len(les1_mp3_candidates) == 1
+    les1_mp3 = les1_mp3_candidates[0]
+    assert les1_mp3.name.startswith("01_Практика энергодыхания")
+    assert len(str(les1_mp3)) <= WINDOWS_MAX_PATH
+
+    les2_dir = plan["lesson_paths"]["202"] / "media"
     assert (les2_dir / "02_Две аудиозаписи.mp3").is_file()
     assert (les2_dir / "02_Две аудиозаписи_2.mp3").is_file()
 
-    assert (course_dir / "05_Вторая аудиопрактика" / "media" / "05_Вторая аудиопрактика.mp3").is_file()
-    assert (course_dir / "06_Видео-урок с kinescope" / "media" / "Видео Kinescope.mp4").is_file()
-    assert (course_dir / "08_Заключительное аудио" / "media" / "08_Заключительное аудио.mp3").is_file()
+    assert (plan["lesson_paths"]["205"] / "media" / "05_Вторая аудиопрактика.mp3").is_file()
+    assert (plan["lesson_paths"]["206"] / "media" / "Видео Kinescope.mp4").is_file()
+    assert (plan["lesson_paths"]["208"] / "media" / "08_Заключительное аудио.mp3").is_file()
 
     joined_logs = "\n".join(logs)
     assert "58c8641a9f0b.mp3" in joined_logs
@@ -1113,5 +1116,120 @@ def test_run_media_download_two_mp3_files_and_eight_lesson_section_criterion(
     assert "медиа не найдено" in joined_logs
     assert "Индекс раздела:" in joined_logs
     assert (course_dir / "index.md").is_file()
+
+
+def test_end_to_end_nested_hierarchy_text_media_and_indexes(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
+    monkeypatch.setattr("getdump.downloader.orchestrator.REQUEST_DELAY_SEC", 0.0)
+
+    pages = {
+        "/teach/control/stream/view/id/1": """<!DOCTYPE html><html><body>
+            <h1>Библиотека</h1>
+            <a href="/teach/control/lesson/view?id=501">Хроники</a>
+            <a href="/teach/control/training/view/id/10">МАЙ 2026</a>
+        </body></html>""",
+        "/teach/control/training/view/id/10": """<!DOCTYPE html><html><body>
+            <h1>МАЙ 2026</h1>
+            <a href="/teach/control/training/view/id/11">Основы</a>
+            <a href="/teach/control/stream/view/id/12">Практики</a>
+        </body></html>""",
+        "/teach/control/training/view/id/11": """<!DOCTYPE html><html><body>
+            <h1>Основы</h1>
+            <a href="/teach/control/lesson/view?id=1101">Теория</a>
+        </body></html>""",
+        "/teach/control/stream/view/id/12": """<!DOCTYPE html><html><body>
+            <h1>Практики</h1>
+            <a href="/teach/control/course/view/id/121">Ежедневные</a>
+            <a href="/teach/control/training/view/id/122">Музыка</a>
+        </body></html>""",
+        "/teach/control/course/view/id/121": """<!DOCTYPE html><html><body>
+            <h1>Ежедневные</h1>
+            <a href="/teach/control/lesson/view?id=1211">Утро</a>
+        </body></html>""",
+        "/teach/control/training/view/id/122": """<!DOCTYPE html><html><body>
+            <h1>Музыка</h1>
+            <a href="/teach/control/lesson/view?id=1221">Мелодия</a>
+        </body></html>""",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path in pages:
+            return httpx.Response(200, text=pages[path])
+        if "id=1221" in str(request.url):
+            return httpx.Response(
+                200,
+                text='<div class="lesson-content"><p>Слушайте трек</p><audio src="/audio/track.mp3"></audio></div>',
+            )
+        if path == "/audio/track.mp3":
+            return httpx.Response(200, headers={"Content-Type": "audio/mpeg"}, content=b"mp3-bytes")
+        return httpx.Response(
+            200,
+            text='<div class="lesson-content"><p>Текст урока</p></div>',
+        )
+
+    client = httpx.Client(
+        base_url="https://school.energybreathing.ru",
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+    course = scan_course(
+        client,
+        "https://school.energybreathing.ru/teach/control/stream/view/id/1",
+        probe_count=0,
+    )
+
+    selected = [les.id for les in course.iter_lessons()]
+    assert selected == ["501", "1101", "1211", "1221"]
+
+    text_report = run_text_download(client, course, selected, tmp_path)
+    assert text_report.total_errors == 0
+    assert text_report.lessons_written == 4
+
+    class DummyYtdl:
+        def __init__(self, opts: dict) -> None:
+            pass
+
+        def download(self, urls: list[str]) -> int:
+            return 0
+
+    media_report = run_media_download(
+        client,
+        course,
+        selected,
+        tmp_path,
+        downloader=MediaDownloader(ytdl_cls=DummyYtdl),
+    )
+    assert media_report.total_errors == 0
+    assert media_report.audio_files_written == 1
+
+    root = tmp_path / "Библиотека"
+    assert (root / "01_Библиотека" / "01_Хроники" / "урок.md").is_file()
+    assert (root / "02_МАЙ 2026" / "01_Основы" / "01_Теория" / "урок.md").is_file()
+    assert (
+        root / "02_МАЙ 2026" / "02_Практики" / "01_Ежедневные" / "01_Утро" / "урок.md"
+    ).is_file()
+    music_dir = root / "02_МАЙ 2026" / "02_Практики" / "02_Музыка" / "01_Мелодия"
+    assert (music_dir / "урок.md").is_file()
+    assert (music_dir / "media" / "01_Мелодия.mp3").is_file()
+
+    # Nested index.md files generated at every level with links to subsections and lessons
+    may_index = (root / "02_МАЙ 2026" / "index.md").read_text(encoding="utf-8")
+    assert "[01_Основы](01_Основы/index.md) (1 уроков)" in may_index
+    assert "[02_Практики](02_Практики/index.md) (2 уроков)" in may_index
+
+    practices_index = (root / "02_МАЙ 2026" / "02_Практики" / "index.md").read_text(
+        encoding="utf-8"
+    )
+    assert "[01_Ежедневные](01_Ежедневные/index.md) (1 уроков)" in practices_index
+    assert "[02_Музыка](02_Музыка/index.md) (1 уроков)" in practices_index
+
+    manifest_text = (root / "структура.md").read_text(encoding="utf-8")
+    assert "- Разделов: 6" in manifest_text
+    assert "- Уроков: 4" in manifest_text
+    assert "## 02_МАЙ 2026" in manifest_text
+    assert "### 02_Практики" in manifest_text
+    assert "#### 01_Ежедневные" in manifest_text
+    assert "##### 01_Утро" in manifest_text
 
 

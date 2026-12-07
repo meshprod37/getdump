@@ -70,6 +70,10 @@ CONTAINER_URL_PATTERNS: list[str] = [
 MAX_SCAN_DEPTH: int = 5
 MAX_CONTAINER_PAGES: int = 200
 
+# Windows MAX_PATH protection (260 including NUL terminator -> 259 usable chars)
+WINDOWS_MAX_PATH: int = 259
+PATH_FILE_RESERVE: int = 64
+
 # Back-link markers stripped from container pages before link extraction
 BACK_LINK_MARKERS: list[str] = [
     "←",
