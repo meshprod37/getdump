@@ -1,10 +1,14 @@
 """Unit tests for course structure parser using synthetic HTML fixtures."""
 
+import logging
+
 import httpx
 
 from getdump.config import LOGIN_PATH_MARKER
 from getdump.crawler.course_parser import (
+    extract_container_id,
     extract_lesson_id,
+    is_container_url,
     is_lesson_url,
     normalize_lesson_url_for_ytdlp,
     scan_course,
@@ -301,3 +305,424 @@ def test_normalize_lesson_url_for_ytdlp():
         )
         == "https://school.getcourse.ru/teach/control/lesson/view?id=102&mode=view"
     )
+
+
+def test_container_url_helpers():
+    assert extract_container_id("/teach/control/stream/view/id/936054184") == "936054184"
+    assert extract_container_id("/teach/control/stream/view?id=936054184") == "936054184"
+    assert extract_container_id("/pl/teach/control/course/view/id/10") == "10"
+    assert extract_container_id("/pl/teach/control/course/view?id=10") == "10"
+    assert extract_container_id("/teach/control/training/view/id/20") == "20"
+    assert extract_container_id("/teach/control/training/view?foo=bar&id=20") == "20"
+
+    assert is_container_url("/teach/control/stream/view/id/936054184") is True
+    assert is_container_url("/teach/control/course/view?id=10") is True
+    assert is_container_url("/teach/control/training/view/id/20") is True
+    assert is_container_url("/teach/control/lesson/view?id=123") is False
+    assert is_container_url("/cms/system/login") is False
+    assert is_container_url("#") is False
+
+
+def test_scan_library_stream_with_modules_direct_lesson_and_back_links(monkeypatch):
+    monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
+
+    entry_html = """<!DOCTYPE html>
+    <html>
+    <head><title>Библиотека клуба | Энергодыхание</title></head>
+    <body>
+      <header class="top-header">
+        <a href="/teach/control/course/view?id=998">Все курсы</a>
+      </header>
+      <nav aria-label="breadcrumb" class="breadcrumbs">
+        <a href="/teach/control/stream/view/id/997">Главная</a>
+      </nav>
+      <a class="back-link" href="/teach/control/stream/view/id/996">← К материалам курса</a>
+      <h1>Библиотека клуба</h1>
+
+      <div class="modules-grid">
+        <div class="module-card">
+          <h3>МУЛАДХАРА</h3>
+          <span class="counter">15 уроков</span>
+          <a href="/teach/control/training/view/id/101">Открыть модуль</a>
+        </div>
+        <a class="module-card" href="/pl/teach/control/course/view?id=102">
+          <h3>СВАДХИСТАНА</h3>
+          <span class="badge">просмотрено</span>
+        </a>
+      </div>
+
+      <div class="book-block">
+        <h2>Книга Романа Карловского</h2>
+        <a class="lesson-card" href="/teach/control/lesson/view/id/501">
+          <span class="eyebrow">Книга Романа Карловского</span>
+          <h3>Хроники ясного света</h3>
+          <span class="badge">просмотрено</span>
+          <span class="subtitle">Электронная книга · PDF и EPUB</span>
+        </a>
+      </div>
+
+      <footer>
+        <a href="/teach/control/training/view/id/995">Поддержка</a>
+      </footer>
+    </body>
+    </html>
+    """
+
+    module_101_html = """<!DOCTYPE html>
+    <html>
+    <body>
+      <nav class="breadcrumbs"><a href="/teach/control/stream/view/id/993">Библиотека</a></nav>
+      <a href="/teach/control/stream/view/id/994">← К материалам курса</a>
+      <h1>МУЛАДХАРА</h1>
+      <ul>
+        <li><a href="/teach/control/lesson/view?id=1001">1. Введение в практику</a></li>
+        <li><a href="/teach/control/lesson/view/id/1002">2. Заземление</a></li>
+      </ul>
+    </body>
+    </html>
+    """
+
+    module_102_html = """<!DOCTYPE html>
+    <html>
+    <body>
+      <a href="/teach/control/stream/view/id/936054184">Назад к курсу</a>
+      <h1>СВАДХИСТАНА</h1>
+      <div class="lessons">
+        <a href="/pl/teach/control/lesson/view?id=2001">1. Поток энергии</a>
+        <a href="/pl/teach/control/lesson/view/id/2002">2. Дыхательный цикл</a>
+      </div>
+    </body>
+    </html>
+    """
+
+    visited_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        visited_urls.append(url_str)
+        if "936054184" in url_str:
+            return httpx.Response(200, text=entry_html)
+        if "101" in url_str:
+            return httpx.Response(200, text=module_101_html)
+        if "102" in url_str:
+            return httpx.Response(200, text=module_102_html)
+        return httpx.Response(404, text="Should not be visited")
+
+    client = httpx.Client(
+        base_url="https://school.energybreathing.ru",
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+
+    log_messages: list[str] = []
+    course = scan_course(
+        client,
+        "https://school.energybreathing.ru/teach/control/stream/view/id/936054184",
+        probe_count=0,
+        log_cb=log_messages.append,
+    )
+
+    # Breadcrumbs, nav, header, footer, and back-link containers must NOT be visited
+    assert len(visited_urls) == 3
+    for forbidden in ("993", "994", "995", "996", "997", "998"):
+        assert all(forbidden not in u for u in visited_urls)
+
+    assert course.title == "Библиотека клуба"
+    assert [sec.title for sec in course.sections] == [
+        "Библиотека клуба",
+        "МУЛАДХАРА",
+        "СВАДХИСТАНА",
+    ]
+    assert [sec.order for sec in course.sections] == [1, 2, 3]
+
+    # Entry direct lesson first
+    assert len(course.sections[0].lessons) == 1
+    assert course.sections[0].lessons[0].id == "501"
+    assert course.sections[0].lessons[0].title == "Хроники ясного света"
+
+    # Module 101 lessons in DOM order (both query & path URLs)
+    assert [les.id for les in course.sections[1].lessons] == ["1001", "1002"]
+    assert [les.title for les in course.sections[1].lessons] == [
+        "1. Введение в практику",
+        "2. Заземление",
+    ]
+
+    # Module 102 lessons in DOM order (both /pl query & /pl path URLs)
+    assert [les.id for les in course.sections[2].lessons] == ["2001", "2002"]
+    assert [les.title for les in course.sections[2].lessons] == [
+        "1. Поток энергии",
+        "2. Дыхательный цикл",
+    ]
+
+    # Log shows page k/N progress
+    assert any("Сканирование страницы 1/" in msg for msg in log_messages)
+    assert any("Сканирование страницы 2/3: МУЛАДХАРА" in msg for msg in log_messages)
+    assert any("Сканирование страницы 3/3: СВАДХИСТАНА" in msg for msg in log_messages)
+
+
+def test_card_title_cleans_eyebrow_badge_subtitle_and_duplicates(monkeypatch):
+    monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
+
+    html = """<!DOCTYPE html>
+    <html>
+    <body>
+      <h1>Тестовая библиотека</h1>
+      <div class="cards">
+        <a class="lesson-card" href="/teach/control/lesson/view/id/1">
+          <span class="eyebrow">Книга Романа Карловского</span>
+          <h3><span>Хроники ясного света</span><span class="badge">просмотрено</span></h3>
+          <span class="subtitle">Электронная книга · PDF и EPUB</span>
+        </a>
+        <a class="lesson-card" href="/teach/control/lesson/view/id/2">
+          <span>Первая   практика</span>
+          <span>просмотрено</span>
+          <span>первая практика</span>
+          <span>урок пройден</span>
+          <span>15 уроков</span>
+          <span>3/10</span>
+        </a>
+        <div class="lesson-card">
+          <span class="eyebrow">Бонус</span>
+          <h4>Дыхание   огня</h4>
+          <span class="badge">пройдено</span>
+          <p class="subtitle">Аудио · MP3</p>
+          <a href="/teach/control/lesson/view/id/3">Открыть</a>
+        </div>
+      </div>
+    </body>
+    </html>
+    """
+
+    client = httpx.Client(
+        base_url="https://school.getcourse.ru",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, text=html)),
+        follow_redirects=True,
+    )
+    course = scan_course(
+        client,
+        "https://school.getcourse.ru/teach/control/stream/view/id/10",
+        probe_count=0,
+    )
+
+    assert len(course.sections) == 1
+    titles = [les.title for les in course.sections[0].lessons]
+    assert titles == [
+        "Хроники ясного света",
+        "Первая практика",
+        "Дыхание огня",
+    ]
+
+
+def test_scan_deduplicates_shared_module_across_pages(monkeypatch):
+    monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
+
+    pages = {
+        "/teach/control/stream/view/id/1": """<html><body>
+            <h1>Поток</h1>
+            <a href="/teach/control/training/view/id/10">Модуль А</a>
+            <a href="/teach/control/training/view/id/20">Модуль Б</a>
+        </body></html>""",
+        "/teach/control/training/view/id/10": """<html><body>
+            <h1>Модуль А</h1>
+            <a href="/teach/control/lesson/view?id=101">Урок А1</a>
+            <a href="/teach/control/training/view/id/30">Общий модуль</a>
+        </body></html>""",
+        "/teach/control/training/view/id/20": """<html><body>
+            <h1>Модуль Б</h1>
+            <a href="/teach/control/lesson/view?id=201">Урок Б1</a>
+            <a href="/pl/teach/control/training/view?id=30">Общий модуль (дубль)</a>
+        </body></html>""",
+        "/teach/control/training/view/id/30": """<html><body>
+            <h1>Общий модуль</h1>
+            <a href="/teach/control/lesson/view?id=301">Урок В1</a>
+        </body></html>""",
+    }
+    fetch_counts: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        fetch_counts[path] = fetch_counts.get(path, 0) + 1
+        return httpx.Response(200, text=pages.get(path, "<html></html>"))
+
+    client = httpx.Client(
+        base_url="https://school.getcourse.ru",
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+    course = scan_course(
+        client,
+        "https://school.getcourse.ru/teach/control/stream/view/id/1",
+        probe_count=0,
+    )
+
+    assert fetch_counts.get("/teach/control/training/view/id/30") == 1
+    assert [sec.title for sec in course.sections] == ["Модуль А", "Модуль Б", "Общий модуль"]
+
+
+def test_scan_avoids_cycle_when_module_links_back_to_entry(monkeypatch):
+    monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
+
+    pages = {
+        "/teach/control/stream/view/id/1": """<html><body>
+            <h1>Главная библиотека</h1>
+            <a href="/teach/control/training/view/id/10">Модуль 1</a>
+        </body></html>""",
+        "/teach/control/training/view/id/10": """<html><body>
+            <h1>Модуль 1</h1>
+            <a href="/teach/control/stream/view/id/1">Библиотека (обратно)</a>
+            <a href="/pl/teach/control/training/view?id=10">Текущий модуль</a>
+            <a href="/teach/control/lesson/view?id=101">Урок 1</a>
+        </body></html>""",
+    }
+    fetch_counts: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        fetch_counts[path] = fetch_counts.get(path, 0) + 1
+        return httpx.Response(200, text=pages.get(path, "<html></html>"))
+
+    client = httpx.Client(
+        base_url="https://school.getcourse.ru",
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+    course = scan_course(
+        client,
+        "https://school.getcourse.ru/teach/control/stream/view/id/1",
+        probe_count=0,
+    )
+
+    assert fetch_counts == {
+        "/teach/control/stream/view/id/1": 1,
+        "/teach/control/training/view/id/10": 1,
+    }
+    assert len(course.sections) == 1
+    assert course.sections[0].title == "Модуль 1"
+    assert [les.id for les in course.sections[0].lessons] == ["101"]
+
+
+def test_scan_stops_with_warning_when_max_container_pages_exceeded(monkeypatch, caplog):
+    monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
+    monkeypatch.setattr("getdump.crawler.course_parser.MAX_CONTAINER_PAGES", 2)
+
+    pages = {
+        "/teach/control/stream/view/id/1": """<html><body>
+            <h1>Поток</h1>
+            <a href="/teach/control/training/view/id/10">Модуль 1</a>
+            <a href="/teach/control/training/view/id/20">Модуль 2</a>
+            <a href="/teach/control/training/view/id/30">Модуль 3</a>
+        </body></html>""",
+        "/teach/control/training/view/id/10": """<html><body>
+            <h1>Модуль 1</h1>
+            <a href="/teach/control/lesson/view?id=101">Урок 1</a>
+        </body></html>""",
+        "/teach/control/training/view/id/20": """<html><body>
+            <h1>Модуль 2</h1>
+            <a href="/teach/control/lesson/view?id=201">Урок 2</a>
+        </body></html>""",
+        "/teach/control/training/view/id/30": """<html><body>
+            <h1>Модуль 3</h1>
+            <a href="/teach/control/lesson/view?id=301">Урок 3</a>
+        </body></html>""",
+    }
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.path)
+        return httpx.Response(200, text=pages[request.url.path])
+
+    client = httpx.Client(
+        base_url="https://school.getcourse.ru",
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="getdump.crawler.course_parser"):
+        course = scan_course(
+            client,
+            "https://school.getcourse.ru/teach/control/stream/view/id/1",
+            probe_count=0,
+        )
+
+    assert len(requested) == 2
+    assert requested == [
+        "/teach/control/stream/view/id/1",
+        "/teach/control/training/view/id/10",
+    ]
+    assert [sec.title for sec in course.sections] == ["Модуль 1"]
+    assert any("лимит" in rec.message.lower() for rec in caplog.records)
+
+
+def test_scan_warns_with_hrefs_when_cards_have_no_container_links(monkeypatch, caplog):
+    monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
+
+    html = """<!DOCTYPE html>
+    <html><body>
+      <h1>Нестандартная библиотека</h1>
+      <div class="module-card">
+        <h3>Модуль X</h3>
+        <a href="/custom/module/slug-42">Открыть модуль</a>
+      </div>
+    </body></html>
+    """
+
+    client = httpx.Client(
+        base_url="https://school.getcourse.ru",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, text=html)),
+        follow_redirects=True,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="getdump.crawler.course_parser"):
+        scan_course(
+            client,
+            "https://school.getcourse.ru/teach/control/stream/view/id/77",
+            probe_count=0,
+        )
+
+    assert any(
+        "/custom/module/slug-42" in rec.message and rec.levelno == logging.WARNING
+        for rec in caplog.records
+    )
+
+
+def test_scan_respects_max_scan_depth(monkeypatch, caplog):
+    monkeypatch.setattr("getdump.crawler.course_parser.REQUEST_DELAY_SEC", 0.0)
+    monkeypatch.setattr("getdump.crawler.course_parser.MAX_SCAN_DEPTH", 1)
+
+    pages = {
+        "/teach/control/stream/view/id/1": """<html><body>
+            <h1>Уровень 0</h1>
+            <a href="/teach/control/training/view/id/10">Уровень 1</a>
+        </body></html>""",
+        "/teach/control/training/view/id/10": """<html><body>
+            <h1>Уровень 1</h1>
+            <a href="/teach/control/lesson/view?id=101">Урок уровня 1</a>
+            <a href="/teach/control/training/view/id/20">Уровень 2</a>
+        </body></html>""",
+        "/teach/control/training/view/id/20": """<html><body>
+            <h1>Уровень 2</h1>
+            <a href="/teach/control/lesson/view?id=201">Урок уровня 2</a>
+        </body></html>""",
+    }
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.path)
+        return httpx.Response(200, text=pages[request.url.path])
+
+    client = httpx.Client(
+        base_url="https://school.getcourse.ru",
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="getdump.crawler.course_parser"):
+        course = scan_course(
+            client,
+            "https://school.getcourse.ru/teach/control/stream/view/id/1",
+            probe_count=0,
+        )
+
+    assert "/teach/control/training/view/id/20" not in requested
+    assert [sec.title for sec in course.sections] == ["Уровень 1"]
+    assert any("глубин" in rec.message.lower() for rec in caplog.records)
