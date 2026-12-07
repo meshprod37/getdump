@@ -1,6 +1,7 @@
 """Download orchestration engine for coordinating lesson text, polls, and quizzes saving."""
 
 import logging
+import os
 import time
 import urllib.parse
 from collections.abc import Callable
@@ -116,6 +117,30 @@ class DownloadReport:
 Report = DownloadReport
 
 
+def _maybe_dump_debug_html(
+    output_path: Path,
+    lesson: Lesson,
+    html: str,
+    emit_log: Callable[[int, str], None] | None = None,
+) -> Path | None:
+    """Save raw lesson HTML to <output>/_debug/lesson-<id>.html when GETDUMP_DEBUG_HTML=1."""
+    if os.environ.get("GETDUMP_DEBUG_HTML") != "1":
+        return None
+    try:
+        safe_id = sanitize_name(str(lesson.id), fallback="unknown")
+        debug_path = output_path / "_debug" / f"lesson-{safe_id}.html"
+        written_path = write_text_file(debug_path, html)
+        msg = f"Debug HTML сохранён: {written_path}"
+        if emit_log is not None:
+            emit_log(logging.INFO, msg)
+        else:
+            logger.info(msg)
+        return written_path
+    except Exception as exc:
+        logger.warning("Failed to save debug HTML for lesson %s: %s", lesson.id, exc)
+        return None
+
+
 def run_text_download(
     client: httpx.Client,
     course: Course,
@@ -176,6 +201,7 @@ def run_text_download(
                     progress_cb(idx, total, lesson.title)
                 continue
 
+            _maybe_dump_debug_html(output_path, lesson, html)
             blocks = extract_content_blocks(html)
             lesson.blocks = blocks
 
@@ -595,8 +621,20 @@ def run_media_download(
     if total == 0:
         return report
 
+    client_jar = getattr(getattr(client, "cookies", None), "jar", None)
     if downloader is None:
-        downloader = MediaDownloader(cookiefile=cookiefile, log_cb=log_cb)
+        downloader = MediaDownloader(
+            cookiefile=cookiefile,
+            cookiejar=client_jar,
+            log_cb=log_cb,
+        )
+    elif (
+        getattr(downloader, "cookiejar", None) is None
+        and getattr(downloader, "cookiefile", None) is None
+        and client_jar is not None
+        and len(client_jar) > 0
+    ):
+        downloader.cookiejar = client_jar
 
     base_domain = extract_base_domain(
         str(client.base_url) if client.base_url else (course.url or "")
@@ -633,6 +671,9 @@ def run_media_download(
                     logging.WARNING,
                     f"[{idx}/{total}] {lesson.title}: не удалось загрузить HTML урока для поиска аудио ({exc})",
                 )
+
+            if lesson_html:
+                _maybe_dump_debug_html(output_path, lesson, lesson_html, emit_log=emit_log)
 
             media_items = extract_media_urls(lesson_html) if lesson_html else []
             emit_log(
@@ -691,6 +732,11 @@ def run_media_download(
             else:
                 err_msg = result.error or "Ошибка скачивания медиа"
                 emit_log(logging.ERROR, f"Ошибка медиа ({lesson.title}): {err_msg}")
+                if len(media_items) == 0:
+                    emit_log(
+                        logging.WARNING,
+                        f"[{idx}/{total}] {lesson.title}: медиа не найдено: запустите с GETDUMP_DEBUG_HTML=1 и пришлите HTML урока",
+                    )
                 report.errors.append((lesson.title, err_msg))
 
             if REQUEST_DELAY_SEC > 0 and idx < total:

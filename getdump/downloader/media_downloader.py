@@ -5,13 +5,17 @@ import io
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Any
+
+from getdump.config import LOGIN_PATH_MARKER
 
 logger = logging.getLogger(__name__)
 
 MEDIA_EXTENSIONS: set[str] = {".mp4", ".mp3", ".m4a", ".ogg", ".wav", ".mkv", ".webm"}
 INCOMPLETE_EXTENSIONS: set[str] = {".part", ".ytdl"}
+SESSION_LOGIN_ERROR_MESSAGE: str = "медиа недоступно: сессия не принята (страница входа)"
 
 
 @dataclass
@@ -61,12 +65,14 @@ class _YtLogger:
 
     def __init__(self, log_cb: Callable[[str], None] | None = None) -> None:
         self.errors: list[str] = []
+        self.messages: list[str] = []
         self._log_cb = log_cb
 
     def _emit(self, level: int, text: str, *, to_cb: bool = True) -> None:
         cleaned = str(text).strip()
         if not cleaned:
             return
+        self.messages.append(cleaned)
         formatted = f"[yt-dlp] {cleaned}"
         logger.log(level, formatted)
         if to_cb and self._log_cb:
@@ -90,6 +96,17 @@ class _YtLogger:
         self._emit(logging.ERROR, f"ERROR: {cleaned}")
 
 
+def _classify_ytdlp_error(
+    raw_error: str, diagnostic_lines: list[str] | None = None
+) -> str:
+    """Map yt-dlp errors containing login redirects to a clear session failure message."""
+    if LOGIN_PATH_MARKER in raw_error:
+        return SESSION_LOGIN_ERROR_MESSAGE
+    if diagnostic_lines and any(LOGIN_PATH_MARKER in line for line in diagnostic_lines):
+        return SESSION_LOGIN_ERROR_MESSAGE
+    return raw_error
+
+
 class MediaDownloader:
     """Downloads audio/video media files for lessons using yt-dlp."""
 
@@ -98,14 +115,17 @@ class MediaDownloader:
         cookiefile: Path | str | None = None,
         ytdl_cls: type | None = None,
         log_cb: Callable[[str], None] | None = None,
+        cookiejar: CookieJar | None = None,
     ) -> None:
-        """Initialize MediaDownloader with optional cookie file, YoutubeDL override, and log callback.
+        """Initialize MediaDownloader with optional cookie jar/file, YoutubeDL override, and log callback.
 
         :param cookiefile: Path to Netscape cookies.txt file.
         :param ytdl_cls: Optional YoutubeDL class override for testing.
         :param log_cb: Optional callback receiving diagnostic log lines.
+        :param cookiejar: Optional in-memory CookieJar (takes priority over cookiefile).
         """
         self.cookiefile = Path(cookiefile) if cookiefile else None
+        self.cookiejar = cookiejar
         self._ytdl_cls = ytdl_cls
         self._log_cb = log_cb
         self._ignored_existing: set[Path] = set()
@@ -158,7 +178,10 @@ class MediaDownloader:
             "logger": yt_logger,
         }
 
-        if self.cookiefile and self.cookiefile.is_file():
+        has_cookiejar = self.cookiejar is not None and len(self.cookiejar) > 0
+        if has_cookiejar:
+            ydl_opts["cookiejar"] = self.cookiejar
+        elif self.cookiefile and self.cookiefile.is_file():
             ydl_opts["cookiefile"] = str(self.cookiefile)
 
         if progress_cb:
@@ -182,6 +205,17 @@ class MediaDownloader:
         stderr_buf = io.StringIO()
         try:
             ydl_instance = ytdl_cls(ydl_opts)
+            if has_cookiejar and self.cookiejar is not None:
+                # yt-dlp's YoutubeDL.cookiejar ignores ydl_opts["cookiejar"] and only
+                # reads cookiefile/cookiesfrombrowser, so sync in-memory cookies directly.
+                target_jar = getattr(ydl_instance, "cookiejar", None)
+                if (
+                    target_jar is not None
+                    and target_jar is not self.cookiejar
+                    and hasattr(target_jar, "set_cookie")
+                ):
+                    for cookie in self.cookiejar:
+                        target_jar.set_cookie(cookie)
             with contextlib.redirect_stderr(stderr_buf):
                 if hasattr(ydl_instance, "__enter__") and hasattr(ydl_instance, "__exit__"):
                     with ydl_instance:
@@ -192,7 +226,16 @@ class MediaDownloader:
             logger.exception("yt-dlp download failed for %s: %s", lesson_url, exc)
             if self._log_cb:
                 self._log_cb(f"[yt-dlp] ERROR: {exc}")
-            return MediaResult(ok=False, files=[], skipped=False, error=str(exc))
+            diag = list(yt_logger.messages)
+            stderr_preview = stderr_buf.getvalue().strip()
+            if stderr_preview:
+                diag.extend(stderr_preview.splitlines())
+            return MediaResult(
+                ok=False,
+                files=[],
+                skipped=False,
+                error=_classify_ytdlp_error(str(exc), diag),
+            )
         finally:
             stderr_text = stderr_buf.getvalue().strip()
             if stderr_text:
@@ -200,6 +243,7 @@ class MediaDownloader:
                     cleaned = line.strip()
                     if not cleaned:
                         continue
+                    yt_logger.messages.append(cleaned)
                     formatted = f"[yt-dlp stderr] {cleaned}"
                     logger.warning(formatted)
                     if self._log_cb:
@@ -213,11 +257,12 @@ class MediaDownloader:
             return MediaResult(ok=True, files=downloaded, skipped=False, error=None)
 
         if retcode != 0 or yt_logger.errors:
-            err_msg = (
+            raw_err_msg = (
                 "; ".join(yt_logger.errors)
                 if yt_logger.errors
                 else f"yt-dlp вернул код ошибки {retcode}"
             )
+            err_msg = _classify_ytdlp_error(raw_err_msg, yt_logger.messages)
             return MediaResult(ok=False, files=[], skipped=False, error=err_msg)
 
         # Successfully executed, no media found in lesson
